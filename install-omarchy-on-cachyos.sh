@@ -65,8 +65,10 @@ stop_sudo_keepalive() {
   fi
 }
 
-# --- Omarchy-style UI (visual only) ---
+# --- Omarchy-style UI (visual only, built-in Tokyo Night palette) ---
 UI_ACTIVE=false
+UI_USE_VT_PALETTE=false
+UI_DRAW_DONE=false
 UI_MODE="install"
 UI_PERCENT=0
 UI_STATUS="Preparando..."
@@ -92,63 +94,50 @@ LOGO
 fi
 
 ui_hex_rgb() { local hex="${1#\#}"; printf '%d;%d;%d' "0x${hex:0:2}" "0x${hex:2:2}" "0x${hex:4:2}"; }
-ui_fg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"; }
-ui_bg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[48;2;%sm' "$c"; }
+ui_vt_fg_code() {
+  case "$1" in
+    "$UI_BG") printf '30' ;;
+    "$UI_ACCENT2") printf '32' ;;
+    "$UI_ACCENT") printf '34' ;;
+    "$UI_FG") printf '37' ;;
+    "$UI_MUTED") printf '90' ;;
+    *) printf '37' ;;
+  esac
+}
+ui_fg() {
+  if $UI_USE_VT_PALETTE; then
+    printf '\033[%sm' "$(ui_vt_fg_code "$1")"
+  else
+    local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"
+  fi
+}
+ui_bg() {
+  if $UI_USE_VT_PALETTE; then
+    printf '\033[40m'
+  else
+    local c; c=$(ui_hex_rgb "$1"); printf '\033[48;2;%sm' "$c"
+  fi
+}
 ui_rst() { printf '\033[0m'; $UI_ACTIVE && printf '%s%s' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_FG")" || true; }
 ui_repeat() { local n=$1 ch=$2 out=""; while (( ${#out} < n )); do out+="$ch"; done; printf '%s' "${out:0:n}"; }
 ui_cols() { tput cols 2>/dev/null || echo 100; }
 ui_lines() { tput lines 2>/dev/null || echo 30; }
 
-ui_is_dark_theme() {
-  local file="$1" mode bg r g b lum
-  mode=$(awk -F= '/^mode[[:space:]]*=/{gsub(/[ "]/,"",$2); print tolower($2); exit}' "$file" 2>/dev/null || true)
-  [[ "$mode" == "light" ]] && return 1
-  [[ "$mode" == "dark" ]] && return 0
-  bg=$(awk -F= '/^background[[:space:]]*=/{gsub(/[ "]/,"",$2); print $2; exit}' "$file" 2>/dev/null || true)
-  if [[ $bg =~ ^#([0-9a-fA-F]{6})$ ]]; then
-    r=$((16#${BASH_REMATCH[1]:0:2})); g=$((16#${BASH_REMATCH[1]:2:2})); b=$((16#${BASH_REMATCH[1]:4:2}))
-    lum=$(( (r*299 + g*587 + b*114) / 1000 ))
-    (( lum < 140 )) && return 0 || return 1
-  fi
-  return 0
-}
-
-ui_read_theme() {
-  local file="$1" key val
-  while IFS='=' read -r key val; do
-    key="${key// /}"; val="${val# }"; val="${val%% }"; val="${val//\"/}"; val="${val//\'/}"
-    [[ $val =~ ^#[0-9a-fA-F]{6}$ ]] || continue
-    case "$key" in
-      background) UI_BG="$val" ;;
-      foreground) UI_FG="$val" ;;
-      accent) UI_ACCENT="$val" ;;
-      green) UI_ACCENT2="$val" ;;
-      muted|selection) [[ $key == "muted" ]] && UI_MUTED="$val" ;;
-    esac
-  done < <(grep -E '^(background|foreground|accent|green|muted)[[:space:]]*=' "$file" 2>/dev/null || true)
-}
-
-ui_pick_theme() {
-  local -a themes=() f choice
-  if [[ -d /usr/share/omarchy/themes ]]; then
-    while IFS= read -r -d '' f; do ui_is_dark_theme "$f" && themes+=("$f"); done < <(find /usr/share/omarchy/themes -mindepth 2 -maxdepth 2 -name colors.toml -print0 2>/dev/null)
-  fi
-  if (( ${#themes[@]} > 0 )); then
-    choice="${themes[RANDOM % ${#themes[@]}]}"
-    UI_THEME_NAME="$(basename "$(dirname "$choice")")"
-    ui_read_theme "$choice"
-  else
-    UI_THEME_NAME="tokyo-night"
-  fi
-}
-
 ui_apply_theme() {
   $UI_ACTIVE || return 0
-  local bgc; bgc=$(ui_hex_rgb "$UI_BG")
-  printf '\033]10;rgb:%02x/%02x/%02x\007' "0x${UI_FG:1:2}" "0x${UI_FG:3:2}" "0x${UI_FG:5:2}" 2>/dev/null || true
-  printf '\033]11;rgb:%02x/%02x/%02x\007' "0x${UI_BG:1:2}" "0x${UI_BG:3:2}" "0x${UI_BG:5:2}" 2>/dev/null || true
-  printf '\033]12;rgb:%02x/%02x/%02x\007' "0x${UI_ACCENT:1:2}" "0x${UI_ACCENT:3:2}" "0x${UI_ACCENT:5:2}" 2>/dev/null || true
-  printf '\033[48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
+  if $UI_USE_VT_PALETTE; then
+    # Linux virtual console (TERM=linux) supports exact 16-color palette
+    # reprogramming via OSC P without 24-bit truecolor quantization artifacts.
+    printf '\033]P01a1b26\033]P1f7768e\033]P29ece6a\033]P3e0af68\033]P47aa2f7\033]P5ad8ee6\033]P6449dab\033]P7a9b1d6' 2>/dev/null || true
+    printf '\033]P8414868\033]P9ff7a93\033]Pab9f27c\033]Pbff9e64\033]Pc7da6ff\033]Pdbb9af7\033]Pe0db9d7\033]Pfc0caf5' 2>/dev/null || true
+    printf '\033[40m\033[37m\033[2J\033[H' 2>/dev/null || true
+  else
+    local bgc; bgc=$(ui_hex_rgb "$UI_BG")
+    printf '\033]10;rgb:%02x/%02x/%02x\007' "0x${UI_FG:1:2}" "0x${UI_FG:3:2}" "0x${UI_FG:5:2}" 2>/dev/null || true
+    printf '\033]11;rgb:%02x/%02x/%02x\007' "0x${UI_BG:1:2}" "0x${UI_BG:3:2}" "0x${UI_BG:5:2}" 2>/dev/null || true
+    printf '\033]12;rgb:%02x/%02x/%02x\007' "0x${UI_ACCENT:1:2}" "0x${UI_ACCENT:3:2}" "0x${UI_ACCENT:5:2}" 2>/dev/null || true
+    printf '\033[48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
+  fi
 }
 
 ui_center_pad() {
@@ -170,9 +159,13 @@ PY
 ui_draw() {
   $UI_ACTIVE || return 0
   local percent="$UI_PERCENT" status="$UI_STATUS" cols logo_width=0 line lw
-  local fill_percent=$percent
+  local fill_percent=$percent vt_flag=0
   [[ "$UI_MODE" == "uninstall" ]] && fill_percent=$((100 - percent))
+  $UI_USE_VT_PALETTE && vt_flag=1
   cols=$(ui_cols)
+  if $UI_DRAW_DONE; then
+    printf '\0337'
+  fi
   tput cup 0 0 2>/dev/null || printf '\033[H'
   for line in "${UI_LOGO_LINES[@]}"; do
     lw=$(python3 - "$line" <<'PY'
@@ -194,19 +187,21 @@ PY
   local i=0 total=${#UI_LOGO_LINES[@]}
   for line in "${UI_LOGO_LINES[@]}"; do
     printf '%s%s' "$(ui_bg "$UI_BG")" "$padstr"
-    python3 - "$line" "$fill_percent" "$i" "$total" "$UI_ACCENT2" "$UI_ACCENT" "$UI_MUTED" "$UI_BG" <<'PY'
+    python3 - "$line" "$fill_percent" "$i" "$total" "$UI_ACCENT2" "$UI_ACCENT" "$UI_MUTED" "$UI_BG" "$vt_flag" <<'PY'
 import sys
 s=sys.argv[1]; percent=int(sys.argv[2]); row=int(sys.argv[3]); total=int(sys.argv[4])
-acc2,acc,mut,bg=sys.argv[5:9]
+acc2,acc,mut,bg=sys.argv[5:9]; vt=int(sys.argv[9])
 def hr(h): h=h.lstrip('#'); return f"{int(h[0:2],16)};{int(h[2:4],16)};{int(h[4:6],16)}"
 filled_rows=(percent/100.0)*total; from_bottom=(total-1-row)
-if percent>=100: color=acc2
-elif percent<=0: color=mut
-elif from_bottom < int(filled_rows): color=acc2
-elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color=acc
-else: color=mut
-for c in s: sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{c}")
-sys.stdout.write('\033[K')
+if percent>=100: color, vt_fg = acc2, 32
+elif percent<=0: color, vt_fg = mut, 90
+elif from_bottom < int(filled_rows): color, vt_fg = acc2, 32
+elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color, vt_fg = acc, 34
+else: color, vt_fg = mut, 90
+if vt:
+    sys.stdout.write(f"\033[{vt_fg};40m{s}\033[K")
+else:
+    sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{s}\033[K")
 PY
     printf '\n'
     ((i++)) || true
@@ -222,8 +217,13 @@ PY
   local sp; sp=$(ui_center_pad "$status")
   printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$sp" "$(ui_fg "$UI_FG")" "$status" "$(ui_rst)"
   printf '%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$cols" "─")"
-  ui_rst
-  tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+  if $UI_DRAW_DONE; then
+    printf '\0338'
+  else
+    ui_rst
+    tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+    UI_DRAW_DONE=true
+  fi
 }
 
 ui_step() {
@@ -236,11 +236,17 @@ ui_step() {
 ui_cleanup() {
   local status=$?
   if $UI_ACTIVE; then
-    tput sgr0 2>/dev/null || true
-    tput cnorm 2>/dev/null || true
     local lines; lines=$(ui_lines)
+    tput sgr0 2>/dev/null || true
     tput csr 0 "$((lines-1))" 2>/dev/null || true
-    printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+    tput cup "$((lines-1))" 0 2>/dev/null || true
+    tput cnorm 2>/dev/null || true
+    if $UI_USE_VT_PALETTE; then
+      printf '\033]R\033[0m' 2>/dev/null || true
+    else
+      printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+    fi
+    printf '\n'
   fi
   stop_sudo_keepalive
   if ((status != 0)) && [[ $PACMAN_CONF_CHANGED == true && -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]]; then
@@ -254,13 +260,16 @@ ui_init() {
   UI_MODE="$1"
   [[ -t 1 ]] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
+  local lines; lines=$(ui_lines)
+  local header_lines=$(( 1 + ${#UI_LOGO_LINES[@]} + 4 ))
+  (( lines <= header_lines + 3 )) && return 0
   UI_ACTIVE=true
-  ui_pick_theme
+  UI_DRAW_DONE=false
+  UI_HEADER_LINES=$header_lines
+  [[ ${TERM:-} == linux ]] && UI_USE_VT_PALETTE=true || UI_USE_VT_PALETTE=false
   ui_apply_theme
-  UI_HEADER_LINES=$(( 1 + ${#UI_LOGO_LINES[@]} + 4 ))
   tput clear 2>/dev/null || printf '\033[2J\033[H'
   tput civis 2>/dev/null || true
-  local lines; lines=$(ui_lines)
   tput csr "$UI_HEADER_LINES" "$((lines-1))" 2>/dev/null || true
   tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
   ui_draw
@@ -1304,8 +1313,6 @@ write_version_guard_pacman_conf
 
 configure_limine_update_compatibility
 
-ui_step 30 "Sincronizando sistema e instalando Omarchy"
-info 'Synchronizing the system and installing Omarchy (full Arch upgrade required)'
 ui_step 35 "Refrescando bases de paquetes y verificando release"
 info 'Refreshing package databases and checking the official Omarchy edge release'
 sudo pacman -Syy
@@ -1350,10 +1357,20 @@ EOF
   pacman_args+=(--overwrite "${skel_alacritty#/}")
 fi
 
+# Upgrade CachyOS first in its own transaction. When [omarchy] publishes a
+# newer rebuild of a shared package (e.g. aquamarine) required by omarchy-dev,
+# running -Syu and installing omarchy-dev together lets sysupgrade queue the
+# older CachyOS candidate first and fail dependency resolution.
+ui_step 42 "Actualizando sistema base de CachyOS"
+info 'Upgrading existing CachyOS packages before installing Omarchy'
+sudo pacman -Su
+
+ui_step 52 "Instalando paquetes de Omarchy"
+info "Installing $package_name"
 if [[ $package_name == "omarchy-dev" ]]; then
-  sudo pacman -Syu --needed --ask=4 "${pacman_args[@]}" omarchy-dev omarchy-settings-dev
+  sudo pacman -S --needed --ask=4 "${pacman_args[@]}" omarchy-dev omarchy-settings-dev
 else
-  sudo pacman -Syu --needed --ask=4 "${pacman_args[@]}" omarchy
+  sudo pacman -S --needed --ask=4 "${pacman_args[@]}" omarchy
 fi
 
 installed_omarchy=$(pacman -Q "$package_name" 2>/dev/null | awk '{print $2}')
