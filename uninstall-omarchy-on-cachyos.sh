@@ -12,6 +12,12 @@ readonly GREETD_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-greetd"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
 readonly NO_ENCRYPT_DROPIN="/etc/mkinitcpio.conf.d/99-omarchy-cachyos-no-encrypt.conf"
 readonly NO_ENCRYPT_MARKER="$INSTALL_STATE_DIR/created-no-encrypt-dropin"
+readonly UPDATE_COMPAT_HELPER="/usr/local/bin/omarchy-on-cachyos-patch-update"
+readonly UPDATE_COMPAT_HOOK="/etc/pacman.d/hooks/95-omarchy-on-cachyos-update-compat.hook"
+readonly TITLEBARS_HELPER="/usr/local/bin/omarchy-cachyos-rebuild-titlebars"
+readonly TITLEBARS_HOOK="/etc/pacman.d/hooks/95-omarchy-cachyos-titlebars.hook"
+readonly TITLEBARS_STAMP="$INSTALL_STATE_DIR/titlebars-built-for.stamp"
+readonly CACHE_DIR="/var/cache/omarchy-on-cachyos"
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_ACCENT")" "$(ui_fg "$UI_FG")" "$*" "$(ui_rst)"; else printf '\n==> %s\n' "$*"; fi; }
@@ -357,6 +363,9 @@ fi
 if [[ -f $NO_ENCRYPT_MARKER ]]; then
   sudo rm -f -- "$NO_ENCRYPT_DROPIN" "$NO_ENCRYPT_MARKER"
 fi
+
+sudo rm -f -- "$UPDATE_COMPAT_HOOK" "$UPDATE_COMPAT_HELPER" "$TITLEBARS_HOOK" "$TITLEBARS_HELPER" "$TITLEBARS_STAMP"
+sudo rm -rf -- "$CACHE_DIR"
 
 if [[ -f $SESSION_LINK_MARKER ]]; then
   if [[ -L $SESSION_COMPAT_LINK && $(readlink -- "$SESSION_COMPAT_LINK") == "$SESSION_SOURCE" ]]; then

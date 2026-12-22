@@ -39,6 +39,13 @@ readonly GREETD_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-greetd"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
 readonly NO_ENCRYPT_DROPIN="/etc/mkinitcpio.conf.d/99-omarchy-cachyos-no-encrypt.conf"
 readonly NO_ENCRYPT_MARKER="$INSTALL_STATE_DIR/created-no-encrypt-dropin"
+readonly GITHUB_ISSUES_URL="https://github.com/SplashyMorningstar/omarchy-on-cachyos/issues"
+readonly UPDATE_COMPAT_HELPER="/usr/local/bin/omarchy-on-cachyos-patch-update"
+readonly UPDATE_COMPAT_HOOK="/etc/pacman.d/hooks/95-omarchy-on-cachyos-update-compat.hook"
+readonly TITLEBARS_HELPER="/usr/local/bin/omarchy-cachyos-rebuild-titlebars"
+readonly TITLEBARS_HOOK="/etc/pacman.d/hooks/95-omarchy-cachyos-titlebars.hook"
+readonly TITLEBARS_STAMP="$INSTALL_STATE_DIR/titlebars-built-for.stamp"
+readonly CACHE_DIR="/var/cache/omarchy-on-cachyos"
 SUDO_KEEPALIVE_PID=""
 PACMAN_CONF_BACKUP=""
 PACMAN_CONF_CHANGED=false
@@ -1084,6 +1091,227 @@ EOF
   fi
 }
 
+install_update_compat() {
+  local tmp_helper tmp_hook
+  tmp_helper=$(mktemp)
+  cat >"$tmp_helper" <<'PATCH_UPDATE_EOF'
+#!/bin/bash
+set -euo pipefail
+
+# Managed by omarchy-on-cachyos: keep `omarchy update` working while [omarchy]
+# is disabled, and add the CachyOS installer's GitHub Issues link to update
+# failure messages alongside Omarchy's Discord link.
+
+python3 - <<'PY'
+from pathlib import Path
+import sys
+
+ISSUES_URL = "https://github.com/SplashyMorningstar/omarchy-on-cachyos/issues"
+KEYRING_MARKER = "# omarchy-on-cachyos: filter unavailable omarchy-keyring"
+UPDATE_MARKER = "omarchy-on-cachyos/issues"
+
+def patch_keyring():
+    path = Path("/usr/bin/omarchy-update-keyring")
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    if KEYRING_MARKER in text:
+        return
+    target = 'echo -e "\\e[32m\\n$(omarchy-i18n update.signingKeys)\\e[0m"'
+    if target not in text:
+        print("Warning: omarchy-update-keyring changed upstream; skipped CachyOS keyring patch.", file=sys.stderr)
+        return
+    snippet = (
+        f"{KEYRING_MARKER}\n"
+        "if ! pacman-conf --repo-list 2>/dev/null | grep -qx 'omarchy'; then\n"
+        "  _ooc_keyrings=()\n"
+        '  for _ooc_k in "${keyrings[@]}"; do\n'
+        '    [[ $_ooc_k == "omarchy-keyring" ]] && continue\n'
+        '    _ooc_keyrings+=("$_ooc_k")\n'
+        "  done\n"
+        '  keyrings=("${_ooc_keyrings[@]}")\n'
+        "  unset _ooc_keyrings _ooc_k\n"
+        "fi\n"
+        "if pacman -Qq cachyos-keyring &>/dev/null && pacman -Sl cachyos 2>/dev/null | grep -q ' cachyos-keyring '; then\n"
+        '  [[ " ${keyrings[*]} " == *" cachyos-keyring "* ]] || keyrings+=(cachyos-keyring)\n'
+        "fi\n"
+    )
+    path.write_text(text.replace(target, snippet + target, 1), encoding="utf-8")
+
+def patch_update():
+    path = Path("/usr/bin/omarchy-update")
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8")
+    if UPDATE_MARKER in text:
+        return
+    old = "$(omarchy-i18n update.failedHelp https://omarchy.org/discord)\\033[0m"
+    new = (
+        "$(omarchy-i18n update.failedHelp https://omarchy.org/discord)"
+        f"\\nFor Omarchy on CachyOS issues, report bugs at {ISSUES_URL}\\033[0m"
+    )
+    if old not in text:
+        print("Warning: omarchy-update changed upstream; skipped GitHub issues link patch.", file=sys.stderr)
+        return
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+patch_keyring()
+patch_update()
+PY
+PATCH_UPDATE_EOF
+
+  tmp_hook=$(mktemp)
+  cat >"$tmp_hook" <<EOF
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy
+
+[Action]
+Description = Applying Omarchy on CachyOS update compatibility...
+When = PostTransaction
+Exec = $UPDATE_COMPAT_HELPER
+EOF
+
+  sudo install -d -m 755 /usr/local/bin /etc/pacman.d/hooks
+  sudo install -m 755 -o root -g root "$tmp_helper" "$UPDATE_COMPAT_HELPER"
+  sudo install -m 644 -o root -g root "$tmp_hook" "$UPDATE_COMPAT_HOOK"
+  rm -f -- "$tmp_helper" "$tmp_hook"
+
+  info 'Applying CachyOS compatibility for `omarchy update`'
+  sudo "$UPDATE_COMPAT_HELPER" || printf 'Warning: could not apply `omarchy update` compatibility patch.\n' >&2
+}
+
+install_titlebars_rebuild_helper() {
+  local tmp_helper tmp_hook
+  tmp_helper=$(mktemp)
+  cat >"$tmp_helper" <<'REBUILD_TITLEBARS_EOF'
+#!/bin/bash
+set -euo pipefail
+
+# Managed by omarchy-on-cachyos: rebuild omarchy-hyprland-titlebars against
+# the locally installed CachyOS Hyprland headers/ABI so floating window
+# titlebars load without version-mismatch errors.
+
+FORCE=0
+[[ ${1:-} == "--force" ]] && FORCE=1
+
+TITLEBARS_SO="/usr/lib/omarchy-hyprland-titlebars/titlebars.so"
+VERSION_H="/usr/include/hyprland/src/version.h"
+STATE_DIR="/var/lib/omarchy-on-cachyos"
+STAMP_FILE="$STATE_DIR/titlebars-built-for.stamp"
+CACHE_DIR="/var/cache/omarchy-on-cachyos"
+
+[[ -r $VERSION_H ]] || exit 0
+pacman -Qq omarchy-hyprland-titlebars >/dev/null 2>&1 || exit 0
+
+compute_stamp() {
+  local so_hash="missing" commit_hash="unknown" pkgs
+  if [[ -f $TITLEBARS_SO ]]; then
+    so_hash=$(sha256sum "$TITLEBARS_SO" | awk '{print $1}')
+  fi
+  commit_hash=$(awk -F'"' '/^#define[[:space:]]+GIT_COMMIT_HASH[[:space:]]+"/ { print $2; exit }' "$VERSION_H" 2>/dev/null || echo unknown)
+  pkgs=$(LC_ALL=C pacman -Q omarchy-hyprland-titlebars hyprland aquamarine hyprutils hyprgraphics hyprcursor hyprlang 2>/dev/null | sort | tr '\n' ' ' || true)
+  printf 'so=%s\ncommit=%s\npkgs=%s\n' "$so_hash" "$commit_hash" "$pkgs"
+}
+
+current_stamp=$(compute_stamp)
+if (( FORCE == 0 )) && [[ -r $STAMP_FILE ]] && [[ $(<"$STAMP_FILE") == "$current_stamp" ]]; then
+  exit 0
+fi
+
+for cmd in curl tar cmake pkg-config c++; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Warning: '$cmd' not found; skipping omarchy-hyprland-titlebars rebuild." >&2
+    exit 0
+  fi
+done
+
+pkgver=$(pacman -Q omarchy-hyprland-titlebars | awk '{print $2}')
+ver=${pkgver%%-*}
+if [[ ! $ver =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+  echo "Warning: unexpected omarchy-hyprland-titlebars version '$pkgver'; skipping rebuild." >&2
+  exit 0
+fi
+
+mkdir -p "$CACHE_DIR" "$STATE_DIR"
+tarball="$CACHE_DIR/omarchy-hyprland-titlebars-v${ver}.tar.gz"
+url="https://github.com/omacom/omarchy-hyprland-titlebars/archive/refs/tags/v${ver}.tar.gz"
+
+if [[ ! -s $tarball ]]; then
+  tmp_tar=$(mktemp "$CACHE_DIR/.titlebars.XXXXXX")
+  if ! curl -fsSL --connect-timeout 5 --max-time 45 "$url" -o "$tmp_tar"; then
+    rm -f -- "$tmp_tar"
+    echo "Warning: could not download $url; run $0 later when online to rebuild floating titlebars." >&2
+    exit 0
+  fi
+  mv -f -- "$tmp_tar" "$tarball"
+fi
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf -- "$tmpdir"' EXIT
+
+if ! tar -xzf "$tarball" -C "$tmpdir"; then
+  rm -f -- "$tarball"
+  echo "Warning: could not extract $tarball; skipping rebuild." >&2
+  exit 0
+fi
+
+src="$tmpdir/omarchy-hyprland-titlebars-${ver}"
+if [[ ! -f $src/CMakeLists.txt ]]; then
+  echo "Warning: unexpected archive layout for omarchy-hyprland-titlebars v${ver}; skipping rebuild." >&2
+  exit 0
+fi
+
+echo "==> Rebuilding omarchy-hyprland-titlebars v${ver} for installed Hyprland ABI"
+if ! cmake -S "$src" -B "$tmpdir/build" -DCMAKE_BUILD_TYPE=Release >/dev/null ||
+   ! cmake --build "$tmpdir/build" -j"$(nproc)" >/dev/null; then
+  echo "Warning: omarchy-hyprland-titlebars rebuild failed against current Hyprland headers." >&2
+  echo "Warning: retry later with: sudo $0 --force" >&2
+  exit 0
+fi
+
+if [[ ! -s $tmpdir/build/titlebars.so ]]; then
+  echo "Warning: titlebars.so was not produced; skipping install." >&2
+  exit 0
+fi
+
+install -d -m 755 "$(dirname -- "$TITLEBARS_SO")"
+install -m 755 -o root -g root "$tmpdir/build/titlebars.so" "$TITLEBARS_SO"
+compute_stamp >"$STAMP_FILE"
+echo "==> Installed rebuilt titlebars.so"
+REBUILD_TITLEBARS_EOF
+
+  tmp_hook=$(mktemp)
+  cat >"$tmp_hook" <<EOF
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omarchy-hyprland-titlebars
+Target = hyprland
+Target = aquamarine
+Target = hyprutils
+Target = hyprgraphics
+Target = hyprcursor
+Target = hyprlang
+
+[Action]
+Description = Rebuilding Omarchy floating titlebars for CachyOS Hyprland...
+When = PostTransaction
+Exec = $TITLEBARS_HELPER
+EOF
+
+  sudo install -d -m 755 /usr/local/bin /etc/pacman.d/hooks
+  sudo install -m 755 -o root -g root "$tmp_helper" "$TITLEBARS_HELPER"
+  sudo install -m 644 -o root -g root "$tmp_hook" "$TITLEBARS_HOOK"
+  rm -f -- "$tmp_helper" "$tmp_hook"
+
+  info 'Rebuilding Omarchy floating titlebars for CachyOS Hyprland'
+  sudo "$TITLEBARS_HELPER" --force || printf 'Warning: floating titlebars rebuild did not complete.\n' >&2
+}
+
 # Resolve repository-qualified pacman targets so an Omarchy stable build can
 # never be chosen for a package that CachyOS/Arch also publishes (pacman picks
 # the highest available version, not the first repository in pacman.conf).
@@ -1247,6 +1475,20 @@ if [[ ${1:-} == '--fix-sddm-first-login' ]]; then
   start_sudo_keepalive
   seed_sddm_last_user "$(id -un)" || die 'Could not initialize SDDM; inspect the error above.'
   info 'SDDM will use this account on its next start; the password prompt remains enabled.'
+  exit 0
+fi
+
+if [[ ${1:-} == '--apply-cachyos-compat' ]]; then
+  [[ $# -eq 1 ]] || die 'Usage: install-omarchy-on-cachyos.sh --apply-cachyos-compat'
+  [[ $EUID -ne 0 ]] || die 'Run this as the regular user, not with sudo.'
+  command -v sudo >/dev/null || die 'sudo is required.'
+  command -v pacman >/dev/null || die 'pacman is required.'
+  pacman -Q omarchy >/dev/null 2>&1 || die 'Omarchy is not installed.'
+
+  start_sudo_keepalive
+  install_update_compat
+  install_titlebars_rebuild_helper
+  info 'CachyOS compatibility helpers applied. Reload Hyprland (hyprctl reload) if you are already in a session.'
   exit 0
 fi
 
@@ -1420,7 +1662,13 @@ info 'Disabling [omarchy] so CachyOS rolling builds stay authoritative'
 disable_omarchy_repo
 PACMAN_CONF_CHANGED=false
 
-ui_step 84 "Verificando archivos de arranque (Limine/UKI)"
+ui_step 78 "Configurando compatibilidad de omarchy update"
+install_update_compat
+
+ui_step 82 "Compilando barras de título para Hyprland de CachyOS"
+install_titlebars_rebuild_helper
+
+ui_step 88 "Verificando archivos de arranque (Limine/UKI)"
 configure_unencrypted_initramfs_hooks
 if ! rebuild_limine_boot_files; then
   die 'Limine boot-file preparation did not complete. Do not reboot until the reported issue is fixed.'
