@@ -1173,7 +1173,11 @@ own = seen
 sys_names = set()
 for p in own:
     for d in deps.get(p, []):
-        if d in system_repo and d not in own:
+        # Only repo-qualify dependencies that [omarchy] also publishes.
+        # Non-overlapping deps (e.g. zlib) must be left for pacman to resolve
+        # so CachyOS provider packages like zlib-ng-compat stay satisfied
+        # instead of forcing a conflicting literal package install.
+        if d in system_repo and d in omarchy_names and d not in own:
             sys_names.add(d)
 if mode == "base":
     for p in base:
