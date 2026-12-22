@@ -214,7 +214,7 @@ trap ui_cleanup EXIT
 
 confirm() {
   local prompt=$1 default=${2:-no} answer
-
+  $UI_ACTIVE && tput cnorm 2>/dev/null || true
   while true; do
     if [[ $default == yes ]]; then
       read -r -p "$prompt [Y/n]: " answer
@@ -223,13 +223,13 @@ confirm() {
     fi
 
     case ${answer,,} in
-      y|yes) return 0 ;;
-      n|no) return 1 ;;
+      y|yes) $UI_ACTIVE && tput civis 2>/dev/null || true; return 0 ;;
+      n|no) $UI_ACTIVE && tput civis 2>/dev/null || true; return 1 ;;
       '')
         if [[ $default == yes ]]; then
-          return 0
+          $UI_ACTIVE && tput civis 2>/dev/null || true; return 0
         else
-          return 1
+          $UI_ACTIVE && tput civis 2>/dev/null || true; return 1
         fi
         ;;
       *) printf 'Please answer yes or no.\n' >&2 ;;

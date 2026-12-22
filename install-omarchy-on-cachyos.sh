@@ -32,6 +32,39 @@ LIMINE_SNAPSHOT_SYNC_TARGETED=false
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_ACCENT")" "$(ui_fg "$UI_FG")" "$*" "$(ui_rst)"; else printf '\n==> %s\n' "$*"; fi; }
 
+confirm() {
+  local prompt=$1 default=${2:-no} answer
+  $UI_ACTIVE && tput cnorm 2>/dev/null || true
+  while true; do
+    if [[ $default == yes ]]; then
+      read -r -p "$prompt [Y/n]: " answer
+    else
+      read -r -p "$prompt [y/N]: " answer
+    fi
+
+    case ${answer,,} in
+      y|yes) $UI_ACTIVE && tput civis 2>/dev/null || true; return 0 ;;
+      n|no) $UI_ACTIVE && tput civis 2>/dev/null || true; return 1 ;;
+      '')
+        if [[ $default == yes ]]; then
+          $UI_ACTIVE && tput civis 2>/dev/null || true; return 0
+        else
+          $UI_ACTIVE && tput civis 2>/dev/null || true; return 1
+        fi
+        ;;
+      *) printf 'Please answer yes or no.\n' >&2 ;;
+    esac
+  done
+}
+
+stop_sudo_keepalive() {
+  if [[ -n $SUDO_KEEPALIVE_PID ]]; then
+    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
+    SUDO_KEEPALIVE_PID=""
+  fi
+}
+
 # --- Omarchy-style UI (visual only) ---
 UI_ACTIVE=false
 UI_MODE="install"
