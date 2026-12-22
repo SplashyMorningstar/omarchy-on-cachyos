@@ -69,6 +69,7 @@ stop_sudo_keepalive() {
 UI_ACTIVE=false
 UI_USE_VT_PALETTE=false
 UI_DRAW_DONE=false
+UI_CLEAR_ON_CLEANUP=false
 UI_MODE="install"
 UI_PERCENT=0
 UI_STATUS="Preparando..."
@@ -106,9 +107,9 @@ ui_vt_fg_code() {
 }
 ui_fg() {
   if $UI_USE_VT_PALETTE; then
-    printf '\033[%sm' "$(ui_vt_fg_code "$1")"
+    printf '\033[22;%sm' "$(ui_vt_fg_code "$1")"
   else
-    local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"
+    local c; c=$(ui_hex_rgb "$1"); printf '\033[22;38;2;%sm' "$c"
   fi
 }
 ui_bg() {
@@ -130,20 +131,18 @@ ui_apply_theme() {
     # reprogramming via OSC P without 24-bit truecolor quantization artifacts.
     printf '\033]P01a1b26\033]P1f7768e\033]P29ece6a\033]P3e0af68\033]P47aa2f7\033]P5ad8ee6\033]P6449dab\033]P7a9b1d6' 2>/dev/null || true
     printf '\033]P8414868\033]P9ff7a93\033]Pab9f27c\033]Pbff9e64\033]Pc7da6ff\033]Pdbb9af7\033]Pe0db9d7\033]Pfc0caf5' 2>/dev/null || true
-    printf '\033[40m\033[37m\033[2J\033[H' 2>/dev/null || true
+    printf '\033[0;37;40m\033[2J\033[H' 2>/dev/null || true
   else
     local bgc; bgc=$(ui_hex_rgb "$UI_BG")
     printf '\033]10;rgb:%02x/%02x/%02x\007' "0x${UI_FG:1:2}" "0x${UI_FG:3:2}" "0x${UI_FG:5:2}" 2>/dev/null || true
     printf '\033]11;rgb:%02x/%02x/%02x\007' "0x${UI_BG:1:2}" "0x${UI_BG:3:2}" "0x${UI_BG:5:2}" 2>/dev/null || true
     printf '\033]12;rgb:%02x/%02x/%02x\007' "0x${UI_ACCENT:1:2}" "0x${UI_ACCENT:3:2}" "0x${UI_ACCENT:5:2}" 2>/dev/null || true
-    printf '\033[48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
+    printf '\033[0;48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
   fi
 }
 
-ui_center_pad() {
-  local text="$1" cols width
-  cols=$(ui_cols)
-  width=$(python3 - "$text" <<'PY'
+ui_display_width() {
+  python3 - "$1" <<'PY'
 import sys,unicodedata
 s=sys.argv[1]; n=0
 for c in s:
@@ -152,13 +151,28 @@ for c in s:
     else: n+=1
 print(n)
 PY
-  )
-  ui_repeat $(( (cols - width) / 2 )) " "
+}
+
+ui_center_pad() {
+  local text="$1" cols width
+  cols=$(ui_cols)
+  width=$(ui_display_width "$text")
+  local p=$(( (cols - width) / 2 )); (( p < 0 )) && p=0
+  ui_repeat "$p" " "
+}
+
+ui_logo_max_width() {
+  local maxw=0 line lw
+  for line in "${UI_LOGO_LINES[@]}"; do
+    lw=$(ui_display_width "$line")
+    (( lw > maxw )) && maxw=$lw
+  done
+  printf '%d' "$maxw"
 }
 
 ui_draw() {
   $UI_ACTIVE || return 0
-  local percent="$UI_PERCENT" status="$UI_STATUS" cols logo_width=0 line lw
+  local percent="$UI_PERCENT" status="$UI_STATUS" cols logo_width
   local fill_percent=$percent vt_flag=0
   [[ "$UI_MODE" == "uninstall" ]] && fill_percent=$((100 - percent))
   $UI_USE_VT_PALETTE && vt_flag=1
@@ -167,26 +181,14 @@ ui_draw() {
     printf '\0337'
   fi
   tput cup 0 0 2>/dev/null || printf '\033[H'
-  for line in "${UI_LOGO_LINES[@]}"; do
-    lw=$(python3 - "$line" <<'PY'
-import sys,unicodedata
-s=sys.argv[1]; n=0
-for c in s:
-    if unicodedata.east_asian_width(c) in ('W','F'): n+=2
-    elif unicodedata.combining(c): pass
-    else: n+=1
-print(n)
-PY
-)
-    (( lw > logo_width )) && logo_width=$lw
-  done
+  logo_width=$(ui_logo_max_width)
   (( logo_width > cols-4 )) && logo_width=$((cols-4))
   local pad=$(( (cols - logo_width) / 2 )); (( pad < 0 )) && pad=0
   local padstr; padstr=$(ui_repeat "$pad" " ")
-  printf '%s%*s\033[K\n' "$(ui_bg "$UI_BG")" "$cols" ""
-  local i=0 total=${#UI_LOGO_LINES[@]}
+  printf '\033[0m%s%*s\033[K\n' "$(ui_bg "$UI_BG")" "$cols" ""
+  local i=0 total=${#UI_LOGO_LINES[@]} line
   for line in "${UI_LOGO_LINES[@]}"; do
-    printf '%s%s' "$(ui_bg "$UI_BG")" "$padstr"
+    printf '\033[0m%s%s' "$(ui_bg "$UI_BG")" "$padstr"
     python3 - "$line" "$fill_percent" "$i" "$total" "$UI_ACCENT2" "$UI_ACCENT" "$UI_MUTED" "$UI_BG" "$vt_flag" <<'PY'
 import sys
 s=sys.argv[1]; percent=int(sys.argv[2]); row=int(sys.argv[3]); total=int(sys.argv[4])
@@ -199,9 +201,9 @@ elif from_bottom < int(filled_rows): color, vt_fg = acc2, 32
 elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color, vt_fg = acc, 34
 else: color, vt_fg = mut, 90
 if vt:
-    sys.stdout.write(f"\033[{vt_fg};40m{s}\033[K")
+    sys.stdout.write(f"\033[0;{vt_fg};40m{s}\033[K")
 else:
-    sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{s}\033[K")
+    sys.stdout.write(f"\033[0;38;2;{hr(color)};48;2;{hr(bg)}m{s}\033[K")
 PY
     printf '\n'
     ((i++)) || true
@@ -210,13 +212,13 @@ PY
   local bpad; bpad=$(( (cols-bar_width)/2 )); (( bpad < 0 )) && bpad=0
   local bpadstr; bpadstr=$(ui_repeat "$bpad" " ")
   local filled=$(( bar_width * fill_percent / 100 )); local empty=$(( bar_width - filled ))
-  printf '%s%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$bpadstr" "$(ui_fg "$UI_ACCENT2")" "$(ui_repeat "$filled" "█")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$empty" "░")"
+  printf '\033[0m%s%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$bpadstr" "$(ui_fg "$UI_ACCENT2")" "$(ui_repeat "$filled" "█")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$empty" "░")"
   local info_line; info_line=$(printf ' %3d%%  •  tema: %s  •  %s ' "$percent" "$UI_THEME_NAME" "$UI_MODE")
   local ip; ip=$(ui_center_pad "$info_line")
-  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$ip" "$(ui_fg "$UI_ACCENT")" "$info_line" "$(ui_rst)"
+  printf '\033[0m%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$ip" "$(ui_fg "$UI_ACCENT")" "$info_line" "$(ui_rst)"
   local sp; sp=$(ui_center_pad "$status")
-  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$sp" "$(ui_fg "$UI_FG")" "$status" "$(ui_rst)"
-  printf '%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$cols" "─")"
+  printf '\033[0m%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$sp" "$(ui_fg "$UI_FG")" "$status" "$(ui_rst)"
+  printf '\033[0m%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$cols" "─")"
   if $UI_DRAW_DONE; then
     printf '\0338'
   else
@@ -233,20 +235,126 @@ ui_step() {
   if $UI_ACTIVE; then ui_draw; else info "$status"; fi
 }
 
+ui_finish_screen() {
+  # Returns 0 if the user selects Reboot, 1 if the user selects Salir.
+  $UI_ACTIVE || return 1
+  local cols lines logo_width selected=0 key extra
+  cols=$(ui_cols)
+  lines=$(ui_lines)
+  logo_width=$(ui_logo_max_width)
+  (( logo_width > cols - 4 )) && logo_width=$((cols - 4))
+  local lpad=$(( (cols - logo_width) / 2 )); (( lpad < 0 )) && lpad=0
+  local lpadstr; lpadstr=$(ui_repeat "$lpad" " ")
+  local block_height=$(( ${#UI_LOGO_LINES[@]} + 8 ))
+  local top_row=$(( (lines - block_height) / 2 )); (( top_row < 1 )) && top_row=1
+
+  tput csr 0 "$((lines-1))" 2>/dev/null || true
+  tput civis 2>/dev/null || true
+
+  render_finish() {
+    local bg_s sel_s unsel_s txt_s mut_s
+    if $UI_USE_VT_PALETTE; then
+      bg_s=$'\033[0;37;40m'
+      sel_s=$'\033[0;30;42m'
+      unsel_s=$'\033[0;90;40m'
+      txt_s=$'\033[0;37;40m'
+      mut_s=$'\033[0;90;40m'
+    else
+      local bgc fgc gnc mutc
+      bgc=$(ui_hex_rgb "$UI_BG"); fgc=$(ui_hex_rgb "$UI_FG")
+      gnc=$(ui_hex_rgb "$UI_ACCENT2"); mutc=$(ui_hex_rgb "$UI_MUTED")
+      bg_s="\033[0;38;2;${fgc};48;2;${bgc}m"
+      sel_s="\033[0;38;2;${bgc};48;2;${gnc}m"
+      unsel_s="\033[0;38;2;${mutc};48;2;${bgc}m"
+      txt_s="\033[0;38;2;${fgc};48;2;${bgc}m"
+      mut_s="\033[0;38;2;${mutc};48;2;${bgc}m"
+    fi
+
+    printf '%b\033[2J\033[H' "$bg_s"
+    tput cup "$top_row" 0 2>/dev/null || true
+    local line
+    for line in "${UI_LOGO_LINES[@]}"; do
+      printf '%b%s%s%s%b\n' "$bg_s" "$lpadstr" "$(ui_fg "$UI_ACCENT2")" "$line" "$bg_s"
+    done
+    printf '\n'
+    local msg="Instalación terminada"
+    local mp; mp=$(ui_center_pad "$msg")
+    printf '%b%s%b%s%b\n\n' "$bg_s" "$mp" "$txt_s" "$msg" "$bg_s"
+
+    local b_top="┌──────────────┐    ┌──────────────┐"
+    local b_bot="└──────────────┘    └──────────────┘"
+    local bp; bp=$(ui_center_pad "$b_top")
+    if (( selected == 0 )); then
+      printf '%b%s%s%s%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "┌──────────────┐    $(ui_fg "$UI_MUTED")┌──────────────┐" "$bg_s"
+      printf '%b%s%s│%b    Reboot    %s│%b    %b│    Salir     │%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "$sel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s" "$unsel_s" "$bg_s"
+      printf '%b%s%s%s%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "└──────────────┘    $(ui_fg "$UI_MUTED")└──────────────┘" "$bg_s"
+    else
+      printf '%b%s%b┌──────────────┐    %s┌──────────────┐%b\n' "$bg_s" "$bp" "$unsel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
+      printf '%b%s%b│    Reboot    │%b    %s│%b    Salir     %s│%b\n' "$bg_s" "$bp" "$unsel_s" "$bg_s" "$(ui_fg "$UI_ACCENT2")" "$sel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
+      printf '%b%s%b└──────────────┘    %s└──────────────┘%b\n' "$bg_s" "$bp" "$unsel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
+    fi
+    printf '\n'
+    local hint="Usa ←/→ o Tab para elegir • Enter para confirmar"
+    local hp; hp=$(ui_center_pad "$hint")
+    printf '%b%s%b%s%b\n' "$bg_s" "$hp" "$mut_s" "$hint" "$bg_s"
+  }
+
+  while true; do
+    render_finish
+    if ! IFS= read -rsn1 key; then
+      return 1
+    fi
+    case "$key" in
+      '')
+        (( selected == 0 )) && return 0 || return 1
+        ;;
+      $'\t'|h|H|l|L)
+        selected=$((1 - selected))
+        ;;
+      r|R)
+        return 0
+        ;;
+      q|Q)
+        return 1
+        ;;
+      $'\x1b')
+        if IFS= read -rsn2 -t 0.05 extra; then
+          case "$extra" in
+            '[C'|'[D'|'OC'|'OD') selected=$((1 - selected)) ;;
+          esac
+        else
+          return 1
+        fi
+        ;;
+    esac
+  done
+}
+
 ui_cleanup() {
   local status=$?
   if $UI_ACTIVE; then
     local lines; lines=$(ui_lines)
     tput sgr0 2>/dev/null || true
     tput csr 0 "$((lines-1))" 2>/dev/null || true
-    tput cup "$((lines-1))" 0 2>/dev/null || true
-    tput cnorm 2>/dev/null || true
-    if $UI_USE_VT_PALETTE; then
-      printf '\033]R\033[0m' 2>/dev/null || true
+    if $UI_CLEAR_ON_CLEANUP; then
+      tput cup 0 0 2>/dev/null || true
+      tput cnorm 2>/dev/null || true
+      if $UI_USE_VT_PALETTE; then
+        printf '\033]R\033[0m\033[2J\033[H' 2>/dev/null || true
+      else
+        printf '\033]110\007\033]111\007\033]112\007\033[0m\033[2J\033[H' 2>/dev/null || true
+      fi
     else
-      printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+      tput cup "$((lines-1))" 0 2>/dev/null || true
+      tput cnorm 2>/dev/null || true
+      if $UI_USE_VT_PALETTE; then
+        # Do not emit OSC R without clearing the screen: Linux simpledrm/fbcon
+        # leaves stale Tokyo Night background cells mixed with VGA black cells.
+        printf '\033[0;37;40m\n' 2>/dev/null || true
+      else
+        printf '\033]110\007\033]111\007\033]112\007\033[0m\n' 2>/dev/null || true
+      fi
     fi
-    printf '\n'
   fi
   stop_sudo_keepalive
   if ((status != 0)) && [[ $PACMAN_CONF_CHANGED == true && -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]]; then
@@ -265,6 +373,7 @@ ui_init() {
   (( lines <= header_lines + 3 )) && return 0
   UI_ACTIVE=true
   UI_DRAW_DONE=false
+  UI_CLEAR_ON_CLEANUP=false
   UI_HEADER_LINES=$header_lines
   [[ ${TERM:-} == linux ]] && UI_USE_VT_PALETTE=true || UI_USE_VT_PALETTE=false
   ui_apply_theme
@@ -1357,21 +1466,154 @@ EOF
   pacman_args+=(--overwrite "${skel_alacritty#/}")
 fi
 
-# Upgrade CachyOS first in its own transaction. When [omarchy] publishes a
-# newer rebuild of a shared package (e.g. aquamarine) required by omarchy-dev,
-# running -Syu and installing omarchy-dev together lets sysupgrade queue the
-# older CachyOS candidate first and fail dependency resolution.
+resolve_omarchy_dep_overrides() {
+  # When a transitive dependency inside [omarchy] requires a newer rebuild of a
+  # shared package (e.g. omarchy-splashd -> aquamarine>=0.16.0-2.3 while
+  # cachyos-extra-v3 carries 0.16.0-2.1), another dep (e.g. hyprland) can pull
+  # the older CachyOS candidate into the transaction first and cause libalpm to
+  # fail resolution. Explicitly prefixing those packages with omarchy/ lets the
+  # transaction pick the required version while keeping CachyOS default for all
+  # other packages.
+  local -a targets=("$@")
+  ((${#targets[@]})) || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  python3 - "${targets[@]}" <<'PY'
+import os
+import re
+import subprocess
+import sys
+
+def run(cmd):
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+def parse_si(output):
+    blocks = []
+    cur = {}
+    last_key = None
+    for line in output.splitlines():
+        if not line.strip():
+            if cur:
+                blocks.append(cur)
+                cur = {}
+                last_key = None
+            continue
+        m = re.match(r'^([A-Za-z ]+?)\s*:\s*(.*)$', line)
+        if m:
+            last_key = m.group(1).strip()
+            cur[last_key] = m.group(2).strip()
+        elif last_key and line.startswith(' '):
+            cur[last_key] = (cur[last_key] + ' ' + line.strip()).strip()
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+def vercmp(a, b):
+    r = run(["vercmp", a, b])
+    return int(r.stdout.strip()) if r.returncode == 0 else 0
+
+def satisfies(ver, op, req):
+    if op == '=' and '-' not in req and '-' in ver:
+        ver = ver.split('-', 1)[0]
+    c = vercmp(ver, req)
+    if op == '>=': return c >= 0
+    if op == '>':  return c > 0
+    if op == '=':  return c == 0
+    return True
+
+om_list = set(run(["pacman", "-Slq", "omarchy"]).stdout.split())
+if not om_list:
+    sys.exit(0)
+
+om_info = {}
+def get_om_info(names):
+    missing = [n for n in names if n in om_list and n not in om_info]
+    if not missing:
+        return
+    r = run(["pacman", "-Si"] + [f"omarchy/{n}" for n in missing])
+    for blk in parse_si(r.stdout):
+        name = blk.get("Name")
+        if name:
+            om_info[name] = blk
+
+def get_default_and_om_versions(name):
+    r = run(["pacman", "-Si", name])
+    def_ver = om_ver = None
+    for blk in parse_si(r.stdout):
+        repo = blk.get("Repository")
+        ver = blk.get("Version")
+        if blk.get("Name") != name or not repo or not ver:
+            continue
+        if repo == "omarchy":
+            om_ver = ver
+        elif repo != "omarchy-cachyos-pins" and def_ver is None:
+            def_ver = ver
+    return def_ver, om_ver
+
+seen = set()
+frontier = [t for t in sys.argv[1:] if t in om_list]
+overrides = []
+overrides_set = set()
+version_cache = {}
+
+while frontier:
+    get_om_info(frontier)
+    next_frontier = []
+    for pkg in frontier:
+        if pkg in seen:
+            continue
+        seen.add(pkg)
+        blk = om_info.get(pkg)
+        if not blk:
+            continue
+        deps_raw = blk.get("Depends On", "")
+        if not deps_raw or deps_raw == "None":
+            continue
+        for dep in deps_raw.split():
+            m = re.match(r'^([^<>=]+?)(?:(>=|>|=)(.+))?$', dep)
+            if not m:
+                continue
+            dname, op, req = m.groups()
+            if '.so' in dname:
+                continue
+            if op and dname in om_list:
+                if dname not in version_cache:
+                    version_cache[dname] = get_default_and_om_versions(dname)
+                def_ver, om_ver = version_cache[dname]
+                if def_ver and om_ver and not satisfies(def_ver, op, req) and satisfies(om_ver, op, req):
+                    if dname not in overrides_set:
+                        overrides_set.add(dname)
+                        overrides.append(f"omarchy/{dname}")
+            if dname in om_list and dname not in seen:
+                next_frontier.append(dname)
+    frontier = next_frontier
+
+for o in overrides:
+    print(o)
+PY
+}
+
+# Upgrade CachyOS first in its own transaction, then install Omarchy with any
+# required versioned dependency overrides from [omarchy] listed first.
 ui_step 42 "Actualizando sistema base de CachyOS"
 info 'Upgrading existing CachyOS packages before installing Omarchy'
 sudo pacman -Su
 
+if [[ $package_name == "omarchy-dev" ]]; then
+  target_packages=(omarchy-dev omarchy-settings-dev)
+else
+  target_packages=(omarchy)
+fi
+mapfile -t omarchy_dep_overrides < <(resolve_omarchy_dep_overrides "${target_packages[@]}")
+if ((${#omarchy_dep_overrides[@]})); then
+  info "Selecting required newer package(s) from [omarchy]: ${omarchy_dep_overrides[*]}"
+fi
+
 ui_step 52 "Instalando paquetes de Omarchy"
 info "Installing $package_name"
-if [[ $package_name == "omarchy-dev" ]]; then
-  sudo pacman -S --needed --ask=4 "${pacman_args[@]}" omarchy-dev omarchy-settings-dev
-else
-  sudo pacman -S --needed --ask=4 "${pacman_args[@]}" omarchy
-fi
+sudo pacman -S --needed --ask=4 "${pacman_args[@]}" "${omarchy_dep_overrides[@]}" "${target_packages[@]}"
 
 installed_omarchy=$(pacman -Q "$package_name" 2>/dev/null | awk '{print $2}')
 [[ -n $installed_omarchy ]] || die "Package $package_name was not found after the package transaction."
@@ -1404,6 +1646,19 @@ offer_enable_sddm_if_no_manager "$display_manager"
 final_display_manager=$(detect_display_manager)
 
 ui_step 100 "Instalación completada"
+
+if $UI_ACTIVE; then
+  if ui_finish_screen; then
+    UI_CLEAR_ON_CLEANUP=true
+    stop_sudo_keepalive
+    sudo systemctl reboot || sudo reboot
+    exit 0
+  fi
+  UI_CLEAR_ON_CLEANUP=true
+  ui_cleanup
+  UI_ACTIVE=false
+fi
+
 cat <<'DONE'
 
 Omarchy packages and user defaults are installed. Existing desktops and

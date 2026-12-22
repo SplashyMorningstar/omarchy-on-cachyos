@@ -17,6 +17,7 @@ info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui
 UI_ACTIVE=false
 UI_USE_VT_PALETTE=false
 UI_DRAW_DONE=false
+UI_CLEAR_ON_CLEANUP=false
 UI_MODE="install"
 UI_PERCENT=0
 UI_STATUS="Preparando..."
@@ -54,9 +55,9 @@ ui_vt_fg_code() {
 }
 ui_fg() {
   if $UI_USE_VT_PALETTE; then
-    printf '\033[%sm' "$(ui_vt_fg_code "$1")"
+    printf '\033[22;%sm' "$(ui_vt_fg_code "$1")"
   else
-    local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"
+    local c; c=$(ui_hex_rgb "$1"); printf '\033[22;38;2;%sm' "$c"
   fi
 }
 ui_bg() {
@@ -147,9 +148,9 @@ elif from_bottom < int(filled_rows): color, vt_fg = acc2, 32
 elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color, vt_fg = acc, 34
 else: color, vt_fg = mut, 90
 if vt:
-    sys.stdout.write(f"\033[{vt_fg};40m{s}\033[K")
+    sys.stdout.write(f"\033[0;{vt_fg};40m{s}\033[K")
 else:
-    sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{s}\033[K")
+    sys.stdout.write(f"\033[0;38;2;{hr(color)};48;2;{hr(bg)}m{s}\033[K")
 PY
     printf '\n'
     ((i++)) || true
@@ -187,14 +188,23 @@ ui_cleanup() {
     local lines; lines=$(ui_lines)
     tput sgr0 2>/dev/null || true
     tput csr 0 "$((lines-1))" 2>/dev/null || true
-    tput cup "$((lines-1))" 0 2>/dev/null || true
-    tput cnorm 2>/dev/null || true
-    if $UI_USE_VT_PALETTE; then
-      printf '\033]R\033[0m' 2>/dev/null || true
+    if $UI_CLEAR_ON_CLEANUP; then
+      tput cup 0 0 2>/dev/null || true
+      tput cnorm 2>/dev/null || true
+      if $UI_USE_VT_PALETTE; then
+        printf '\033]R\033[0m\033[2J\033[H' 2>/dev/null || true
+      else
+        printf '\033]110\007\033]111\007\033]112\007\033[0m\033[2J\033[H' 2>/dev/null || true
+      fi
     else
-      printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+      tput cup "$((lines-1))" 0 2>/dev/null || true
+      tput cnorm 2>/dev/null || true
+      if $UI_USE_VT_PALETTE; then
+        printf '\033[0;37;40m\n' 2>/dev/null || true
+      else
+        printf '\033]110\007\033]111\007\033]112\007\033[0m\n' 2>/dev/null || true
+      fi
     fi
-    printf '\n'
   fi
   return "$status"
 }
