@@ -1,14 +1,15 @@
 #!/bin/bash
 set -Eeuo pipefail
 
-# Uses Omarchy's signed edge binary repository so rolling CachyOS packages
-# (including modern Hyprland versions and plugins) stay synchronized, while
-# preserving `omarchy update` as the supported updater.
+# Uses Omarchy's signed stable binary repository ONLY to install the packages
+# that Omarchy owns (desktop scripts, settings, themes, and Omarchy apps).
+# Everything Arch/CachyOS already publishes is installed from CachyOS rolling
+# repositories, and the [omarchy] repo is disabled after installation so the
+# desktop stays on a calm stable release while CachyOS libraries keep updating.
 
 readonly OMARCHY_KEY_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
-readonly OMARCHY_REPO="https://pkgs.omarchy.org/edge/\$arch"
-readonly MIN_OMARCHY_VERSION="4.5.0"
-readonly MIN_OMARCHY_DEV_VERSION="4.0.0.r7000"
+readonly OMARCHY_REPO="https://pkgs.omarchy.org/stable/\$arch"
+readonly MIN_OMARCHY_VERSION="4.6.0"
 
 # Optional Omarchy bundled apps/tools (same package list as omarchy-remove-preinstalls).
 # These are not required for Omarchy to work.
@@ -38,12 +39,6 @@ readonly GREETD_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-greetd"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
 readonly NO_ENCRYPT_DROPIN="/etc/mkinitcpio.conf.d/99-omarchy-cachyos-no-encrypt.conf"
 readonly NO_ENCRYPT_MARKER="$INSTALL_STATE_DIR/created-no-encrypt-dropin"
-readonly VERSION_CHECK_BIN="/usr/local/bin/omarchy-cachyos-version-check"
-readonly VERSION_CHECK_CONFIG="$INSTALL_STATE_DIR/version-check.conf"
-readonly PINS_DIR="$INSTALL_STATE_DIR/pins"
-readonly PINS_REPO_NAME="omarchy-cachyos-pins"
-readonly SKEL_POST_UPDATE_HOOK="/etc/skel/.config/omarchy/hooks/post-update.d/omarchy-cachyos-version-check"
-readonly USER_POST_UPDATE_HOOK="$HOME/.config/omarchy/hooks/post-update.d/omarchy-cachyos-version-check"
 SUDO_KEEPALIVE_PID=""
 PACMAN_CONF_BACKUP=""
 PACMAN_CONF_CHANGED=false
@@ -924,8 +919,8 @@ SDDM_NOTICE
 sync_existing_user_configs() {
   local confirmed=${1:-no}
   [[ $EUID -ne 0 ]] || die 'Run this as the regular desktop user, not with sudo.'
-  pacman -Q omarchy >/dev/null 2>&1 || pacman -Q omarchy-dev >/dev/null 2>&1 || die 'Omarchy is not installed yet.'
-  pacman -Q omarchy-settings >/dev/null 2>&1 || pacman -Q omarchy-settings-dev >/dev/null 2>&1 || die 'The Omarchy settings package is not installed.'
+  pacman -Q omarchy >/dev/null 2>&1 || die 'Omarchy is not installed yet.'
+  pacman -Q omarchy-settings >/dev/null 2>&1 || die 'The Omarchy settings package is not installed.'
   [[ -d /etc/skel ]] || die 'The system user skeleton (/etc/skel) is missing.'
   command -v omarchy-provision-user >/dev/null 2>&1 || die 'Omarchy user provisioning is unavailable.'
 
@@ -938,39 +933,17 @@ WARNING
     confirm "Apply Omarchy's defaults to this home directory?" no || die 'Cancelled; no user files changed.'
   fi
 
-  local package_list
-  local -a base_packages
-  package_list='/usr/share/omarchy/install/omarchy-base.packages'
+  local package_list='/usr/share/omarchy/install/omarchy-base.packages'
   [[ -r $package_list ]] || die "Omarchy base package list not found: $package_list"
-  mapfile -t base_packages < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$package_list")
 
   local install_bundled_apps=${INSTALL_BUNDLED_APPS:-yes}
-  if [[ $install_bundled_apps != yes ]]; then
-    local -a filtered_packages=() bundled
-    local package skip
-    for package in "${base_packages[@]}"; do
-      skip=false
-      for bundled in "${OMARCHY_BUNDLED_PACKAGES[@]}"; do
-        if [[ $package == "$bundled" ]]; then
-          skip=true
-          break
-        fi
-      done
-      [[ $skip == true ]] || filtered_packages+=("$package")
-    done
-    base_packages=("${filtered_packages[@]}")
-    info 'Skipping Omarchy bundled apps/tools as requested'
-  fi
-
+  [[ $install_bundled_apps == yes ]] || info 'Skipping Omarchy bundled apps/tools as requested'
   if pacman -Q tealdeer >/dev/null 2>&1; then
-    local -a filtered_packages=()
-    local package
-    for package in "${base_packages[@]}"; do
-      [[ $package == tldr ]] || filtered_packages+=("$package")
-    done
-    base_packages=("${filtered_packages[@]}")
     info 'Keeping CachyOS tealdeer; omitting the conflicting tldr package'
   fi
+
+  resolve_pacman_targets base "$package_list"
+  local -a base_packages=("${OMARCHY_TARGETS[@]}" "${SYSTEM_TARGETS[@]}")
   ((${#base_packages[@]})) || die 'Omarchy base package list is empty.'
 
   info 'Installing Omarchy base packages required for user provisioning'
@@ -1044,378 +1017,189 @@ configure_legacy_screencast_picker() {
   info "Using XDPH's built-in share picker; installed preview picker $picker_version is incompatible with current Hyprland monitor metadata"
 }
 
-# CachyOS has to stay the first normal repository so its optimized builds keep
-# being used. A small local repository goes before it only for packages that
-# are deliberately newer than the CachyOS candidate (or must track [omarchy]).
-# This is what stops pacman's "local is newer than ..." warnings without a
-# downgrade, and the post-update hook keeps the pin set correct over time.
+# Repository handling and package target selection.
 #
-# The guard itself is embedded below and installed as a self-contained system
-# binary, so the installer always refreshes the installed copy on every run.
-install_version_guard() {
-  info 'Installing the CachyOS/Omarchy version guard'
-  sudo install -d -m 755 -o root -g root "$INSTALL_STATE_DIR" ||
-    die "Could not create $INSTALL_STATE_DIR."
-  sudo install -d -m 755 -o root -g root "$PINS_DIR" ||
-    die "Could not create $PINS_DIR."
+# CachyOS/Arch stays authoritative for every package it publishes. The
+# [omarchy] stable repository is enabled only while installing the packages
+# Omarchy owns, then commented out so `pacman -Syu` / `omarchy update` never
+# replace a rolling CachyOS build with an Omarchy stable build.
 
-  if [[ -r $VERSION_CHECK_CONFIG ]]; then
-    info "Keeping the existing version guard policy: $VERSION_CHECK_CONFIG"
-  else
-    version_check_config_tmp=$(mktemp)
-    cat >"$version_check_config_tmp" <<'CONFIG'
-# <package> <pin|follow>
-# pin: never upgrade from [omarchy]; keep CachyOS upgrades while versions match.
-# follow: upgrade from [omarchy] when the local version is older.
-#
-# hyprland is pinned because Omarchy's titlebar plugin is tied to its 0.57.2
-# build. The preview picker tracks Omarchy's fixed (>= 0.3.0) release, which
-# understands current Hyprland monitor metadata.
-hyprland pin
-hyprland-preview-share-picker follow
-CONFIG
-    sudo install -m 644 -o root -g root "$version_check_config_tmp" "$VERSION_CHECK_CONFIG" ||
-      die 'Could not install the version guard configuration.'
-    rm -f -- "$version_check_config_tmp"
-  fi
+OMARCHY_CONF_BEGIN='# >>> omarchy-on-cachyos'
+OMARCHY_CONF_END='# <<< omarchy-on-cachyos'
 
-  version_guard_tmp=$(mktemp)
-  cat >"$version_guard_tmp" <<'GUARD_SCRIPT'
-#!/bin/bash
-# Generated by install-omarchy-on-cachyos.sh. Do not edit this copy directly.
-#
-# Version guard for Omarchy installed on top of CachyOS.
-#
-# CachyOS packages must remain the default source so their build flags and
-# optimizations keep being used. That means [omarchy] cannot simply be moved
-# to the top of pacman.conf: every package it shares with CachyOS would be
-# replaced by Omarchy's build.
-#
-# pacman only compares a local package against the FIRST enabled repository
-# that contains it. When a package was deliberately installed from Omarchy
-# (or built by hand) at a version newer than the CachyOS candidate, pacman
-# prints "local (...) is newer than ..." on every upgrade. IgnorePkg does not
-# suppress that message (checked against pacman 7.1.0's lib/libalpm/sync.c).
-#
-# This guard fixes the situation without changing which repository is the
-# default:
-#
-#   1. Packages listed as "follow" are upgraded from [omarchy] when the local
-#      version is older than the one published there.
-#   2. Installed packages that are newer than the first CachyOS/Arch candidate
-#      are published in a tiny local repository placed before CachyOS. pacman
-#      then sees an equal version, stays quiet, and never downgrades them.
-#   3. Everything else is left to pacman, so CachyOS remains the default.
-#
-# Configuration: /var/lib/omarchy-on-cachyos/version-check.conf
-#   "<package> pin"     never upgrade from [omarchy]; pin when it is newer
-#                       than the default candidate, but keep taking CachyOS
-#                       upgrades while the versions are equal
-#   "<package> follow"  track the version in [omarchy]
-
-set -Eeuo pipefail
-
-readonly STATE_DIR="/var/lib/omarchy-on-cachyos"
-readonly PINS_DIR="$STATE_DIR/pins"
-readonly CONFIG="$STATE_DIR/version-check.conf"
-readonly PINS_REPO="omarchy-cachyos-pins"
-readonly OMARCHY_REPO="omarchy"
-
-log() { printf '==> %s\n' "$*"; }
-warn() { printf 'Warning: %s\n' "$*" >&2; }
-die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-
-if (( EUID != 0 )); then
-  exec sudo "$0" "$@"
-fi
-
-for command_name in pacman pacman-conf vercmp repo-add awk find install mktemp bsdtar; do
-  command -v "$command_name" >/dev/null 2>&1 || die "Required command not found: $command_name"
-done
-
-[[ -d $STATE_DIR ]] || die "State directory $STATE_DIR is missing. Run the CachyOS installer first."
-[[ -r $CONFIG ]] || die "Configuration file $CONFIG is missing. Run the CachyOS installer first."
-
-install -d -m 755 -o root -g root "$PINS_DIR" || die "Could not create $PINS_DIR."
-
-mapfile -t cache_dirs < <(pacman-conf CacheDir 2>/dev/null) || cache_dirs=()
-(( ${#cache_dirs[@]} )) || cache_dirs=("/var/cache/pacman/pkg")
-
-declare -A policy=()
-while read -r package_name mode _; do
-  [[ -z ${package_name:-} || $package_name == \#* ]] && continue
-  case ${mode:-} in
-    pin | follow) policy[$package_name]=$mode ;;
-  esac
-done <"$CONFIG"
-
-local_version() {
-  pacman -Q "$1" 2>/dev/null | awk 'NF { print $2; exit }'
-}
-
-repo_version() {
-  local repository=$1 package_name=$2 version
-  version=$(LC_ALL=C pacman -Si "$repository/$package_name" 2>/dev/null |
-    awk -F': ' '$1 ~ /^Version[[:space:]]*$/ { print $2; exit }') || return 1
-  [[ -n $version ]] || return 1
-  printf '%s\n' "$version"
-}
-
-# Version in the first enabled repository other than our pin repository; this
-# is the candidate pacman would compare against without the guard.
-default_candidate() {
-  local package_name=$1 repository version
-  while read -r repository; do
-    [[ -n $repository && $repository != "$PINS_REPO" ]] || continue
-    if version=$(repo_version "$repository" "$package_name"); then
-      printf '%s\n' "$version"
-      return 0
-    fi
-  done < <(pacman-conf --repo-list)
-  return 1
-}
-
-version_is_newer() {
-  (( $(vercmp "$1" "$2") > 0 ))
-}
-
-# A hand-installed package often has no copy left in pacman's cache. Rebuild a
-# small package from the files that are actually installed so it can still be
-# pinned. It is only a repository candidate: pacman sees the same version as
-# the local one and never installs it.
-build_pin_package() {
-  local package_name=$1 version=$2 destination=$3
-  local staging archive_name file
-  local -a files=() bsdtar_args=()
-
-  staging=$(mktemp -d) || return 1
-  while IFS= read -r file; do
-    [[ -n $file ]] || continue
-    files+=("${file#/}")
-  done < <(pacman -Qql "$package_name" 2>/dev/null) || {
-    rm -rf -- "$staging"
-    return 1
-  }
-
-  {
-    printf 'pkgname = %s\n' "$package_name"
-    printf 'pkgver = %s\n' "$version"
-    printf 'pkgdesc = locally pinned %s\n' "$package_name"
-    printf 'url = https://archlinux.org\n'
-    printf 'packager = omarchy-cachyos-version-check\n'
-    printf 'arch = %s\n' "$(uname -m)"
-  } >"$staging/.PKGINFO"
-
-  archive_name="$package_name-$version-$(uname -m).pkg.tar.zst"
-  bsdtar_args=(--zstd --no-recursion -cf "$destination/$archive_name" -C "$staging" .PKGINFO -C /)
-  for file in "${files[@]}"; do
-    bsdtar_args+=("$file")
-  done
-  if ! bsdtar "${bsdtar_args[@]}"; then
-    rm -rf -- "$staging"
-    return 1
-  fi
-  rm -rf -- "$staging"
-  printf '%s\n' "$destination/$archive_name"
-}
-
-# Rule 1: if a followed Omarchy package is behind the repository, upgrade it.
-for package_name in "${!policy[@]}"; do
-  [[ ${policy[$package_name]} == follow ]] || continue
-  installed=$(local_version "$package_name") || continue
-  available=$(repo_version "$OMARCHY_REPO" "$package_name") || continue
-  if version_is_newer "$available" "$installed"; then
-    log "Upgrading $package_name $installed -> $available from [$OMARCHY_REPO]"
-    pacman -S --noconfirm --needed "$OMARCHY_REPO/$package_name"
-  fi
-done
-
-# Rule 2: publish locally newer packages so pacman sees an equal version.
-declare -A need_pin=()
-while read -r package_name; do
-  [[ -n $package_name ]] || continue
-  installed=$(local_version "$package_name") || continue
-  candidate=$(default_candidate "$package_name") || continue
-  version_is_newer "$installed" "$candidate" && need_pin[$package_name]=$installed
-done < <(comm -12 \
-  <(pacman -Qnq | sort -u) \
-  <(pacman -Slq "$OMARCHY_REPO" 2>/dev/null | sort -u))
-
-# Rebuild the local repository from scratch so removed pins cannot linger.
-staging=$(mktemp -d) || die 'Could not create a temporary directory.'
-trap 'rm -rf -- "$staging"' EXIT
-pin_count=0
-for package_name in "${!need_pin[@]}"; do
-  installed=${need_pin[$package_name]}
-  package_file=""
-  for cache_dir in "${cache_dirs[@]}"; do
-    [[ -d $cache_dir ]] || continue
-    while IFS= read -r candidate_file; do
-      if [[ -n $candidate_file ]]; then
-        package_file=$candidate_file
-        break 2
-      fi
-    done < <(find "$cache_dir" -maxdepth 1 -type f \
-      -name "$package_name-$installed-*.pkg.tar.zst" -print -quit)
-  done
-
-  if [[ -z $package_file ]]; then
-    # The installed copy may still be in the pin directory from a prior run.
-    while IFS= read -r existing_file; do
-      [[ -n $existing_file ]] && package_file=$existing_file && break
-    done < <(find "$PINS_DIR" -maxdepth 1 -type f \
-      -name "$package_name-$installed-*.pkg.tar.zst" -print -quit)
-  fi
-
-  if [[ -n $package_file ]]; then
-    install -m 644 -o root -g root "$package_file" "$staging/" ||
-      die "Could not stage $package_name-$installed."
-  else
-    log "Rebuilding a pin package for $package_name-$installed from installed files"
-    if ! package_file=$(build_pin_package "$package_name" "$installed" "$staging"); then
-      warn "No package file found for $package_name-$installed; it cannot be pinned."
-      continue
-    fi
-  fi
-  ((pin_count += 1))
-done
-
-find "$PINS_DIR" -mindepth 1 -maxdepth 1 -type f -delete ||
-  die "Could not clear $PINS_DIR."
-
-if (( pin_count > 0 )); then
-  (
-    cd "$staging" || exit 1
-    repo-add -n -R "$PINS_REPO.db.tar.gz" ./*.pkg.tar.zst
-  ) || die 'Could not build the pin repository database.'
-  install -m 644 -o root -g root "$staging"/* "$PINS_DIR/" ||
-    die "Could not install the pin repository into $PINS_DIR."
-else
-  # repo-add silently creates nothing when there are no packages.
-  tar -czf "$staging/$PINS_REPO.db.tar.gz" --files-from /dev/null ||
-    die 'Could not build an empty pin repository database.'
-  ln -sf "$PINS_REPO.db.tar.gz" "$staging/$PINS_REPO.db" ||
-    die 'Could not create the empty pin repository database link.'
-  install -m 644 -o root -g root "$staging"/* "$PINS_DIR/" ||
-    die "Could not install the empty pin repository database."
-fi
-
-log "Pin repository ready with $pin_count package(s); CachyOS remains the default repository."
-GUARD_SCRIPT
-  sudo install -m 755 -o root -g root "$version_guard_tmp" "$VERSION_CHECK_BIN" ||
-    die 'Could not install the version guard script.'
-  rm -f -- "$version_guard_tmp"
-
-  post_update_hook_tmp=$(mktemp)
-  cat >"$post_update_hook_tmp" <<'HOOK'
-#!/bin/bash
-# Keep the CachyOS-first pin set in sync after every `omarchy update`.
-command -v omarchy-cachyos-version-check >/dev/null 2>&1 || exit 0
-omarchy-cachyos-version-check || true
-HOOK
-  sudo install -d -m 755 -o root -g root /etc/skel/.config/omarchy/hooks/post-update.d ||
-    die 'Could not create the system-wide post-update hook directory.'
-  sudo install -m 644 -o root -g root "$post_update_hook_tmp" "$SKEL_POST_UPDATE_HOOK" ||
-    die 'Could not install the system-wide post-update hook.'
-  mkdir -p "${USER_POST_UPDATE_HOOK%/*}" || die 'Could not create the user post-update hook directory.'
-  install -m 644 "$post_update_hook_tmp" "$USER_POST_UPDATE_HOOK" ||
-    die 'Could not install the user post-update hook.'
-  rm -f -- "$post_update_hook_tmp"
-
-  # pacman -Syy runs before the guard has pinned anything, so the file:// repo
-  # needs a valid (empty) database from the very first transaction.
-  if [[ ! -e $PINS_DIR/$PINS_REPO_NAME.db.tar.gz ]]; then
-    empty_db_tmp=$(mktemp -d)
-    tar -czf "$empty_db_tmp/$PINS_REPO_NAME.db.tar.gz" --files-from /dev/null ||
-      die 'Could not create the initial pin repository database.'
-    ln -sf "$PINS_REPO_NAME.db.tar.gz" "$empty_db_tmp/$PINS_REPO_NAME.db" ||
-      die 'Could not link the initial pin repository database.'
-    sudo install -m 644 -o root -g root "$empty_db_tmp"/* "$PINS_DIR/" ||
-      die 'Could not install the initial pin repository database.'
-    rm -rf -- "$empty_db_tmp"
-  fi
-}
-
-# Always build the final layout from the pre-install backup: pins first,
-# CachyOS untouched as the default, Omarchy last. A rerun cannot duplicate
-# either block this way.
-write_version_guard_pacman_conf() {
-  [[ -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]] ||
-    die 'No pacman.conf backup is available to apply the final repository order.'
-  temporary_conf=$(mktemp)
-  awk -v pins_repo="$PINS_REPO_NAME" -v omarchy_server="$OMARCHY_REPO" '
-    function print_pins_repo() {
-      print "[" pins_repo "]"
-      print "SigLevel = Optional TrustAll"
-      print "Server = file:///var/lib/omarchy-on-cachyos/pins"
-      print ""
-    }
-    function print_omarchy_repo() {
-      print "[omarchy]"
-      print "SigLevel = Required DatabaseOptional"
-      print "Server = " omarchy_server
-      print ""
-    }
+strip_omarchy_conf_markers() {
+  awk -v begin="$OMARCHY_CONF_BEGIN" -v end="$OMARCHY_CONF_END" '
+    $0 == begin { skipping = 1; next }
+    $0 == end { skipping = 0; in_omarchy = 0; next }
+    skipping { next }
     /^\[[^]]+\]/ {
-      if ($0 == "[" pins_repo "]" || $0 == "[omarchy]") {
-        skip_repo = 1
-        next
-      }
-      skip_repo = 0
-      if ($0 != "[options]" && !pins_inserted) {
-        print_pins_repo()
-        pins_inserted = 1
-      }
+      in_omarchy = ($0 == "[omarchy]" || $0 == "[omarchy-cachyos-pins]")
     }
-    !skip_repo { print }
-    END {
-      if (!pins_inserted) print_pins_repo()
-      print_omarchy_repo()
-    }
-  ' "$PACMAN_CONF_BACKUP" >"$temporary_conf" ||
+    !in_omarchy { print }
+  ' "$1"
+}
+
+enable_omarchy_repo() {
+  [[ -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]] ||
+    die 'No pacman.conf backup is available to configure the Omarchy repository.'
+  temporary_conf=$(mktemp)
+  strip_omarchy_conf_markers "$PACMAN_CONF_BACKUP" >"$temporary_conf" ||
+    die 'Could not prepare the pacman configuration.'
+  cat >>"$temporary_conf" <<EOF
+$OMARCHY_CONF_BEGIN
+[omarchy]
+SigLevel = Required DatabaseOptional
+Server = $OMARCHY_REPO
+$OMARCHY_CONF_END
+EOF
+  sudo install -m 644 -o root -g root "$temporary_conf" "$PACMAN_CONF" ||
+    die 'Could not apply the pacman configuration.'
+  rm -f -- "$temporary_conf"
+  grep -qx 'omarchy' <<<"$(pacman-conf --repo-list)" ||
+    die 'The [omarchy] repository is not active; restoring the previous configuration.'
+}
+
+disable_omarchy_repo() {
+  [[ -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]] ||
+    die 'No pacman.conf backup is available to finalize the repository configuration.'
+  temporary_conf=$(mktemp)
+  strip_omarchy_conf_markers "$PACMAN_CONF_BACKUP" >"$temporary_conf" ||
     die 'Could not prepare the final pacman configuration.'
+  cat >>"$temporary_conf" <<EOF
+$OMARCHY_CONF_BEGIN
+# Omarchy stable packages stay installed from $OMARCHY_REPO.
+# This repository is intentionally disabled so CachyOS rolling builds remain
+# authoritative for all packages Arch publishes. Uncomment the three lines
+# below if you want to receive Omarchy stable package updates.
+# [omarchy]
+# SigLevel = Required DatabaseOptional
+# Server = $OMARCHY_REPO
+$OMARCHY_CONF_END
+EOF
   sudo install -m 644 -o root -g root "$temporary_conf" "$PACMAN_CONF" ||
     die 'Could not apply the final pacman configuration.'
   rm -f -- "$temporary_conf"
-
-  repo_order=$(pacman-conf --repo-list) || die 'Could not read the configured pacman repository order.'
-  first_repo=$(awk 'NF { print; exit }' <<<"$repo_order")
-  [[ $first_repo == "$PINS_REPO_NAME" ]] ||
-    die "The pin repository is not first in pacman.conf (found '$first_repo'); restoring the previous configuration."
-  grep -qx 'omarchy' <<<"$repo_order" ||
-    die 'The [omarchy] repository is missing after configuration; restoring the previous configuration.'
-  last_repo=$(awk 'NF { last = $0 } END { print last }' <<<"$repo_order")
-  [[ $last_repo == omarchy ]] ||
-    die "Omarchy is not the last repository in pacman.conf (found '$last_repo'); restoring the previous configuration."
+  if pacman-conf --repo-list | grep -qx 'omarchy'; then
+    die 'The [omarchy] repository is still active; restoring the previous configuration.'
+  fi
 }
 
-run_version_guard() {
-  "$VERSION_CHECK_BIN" || die 'Could not synchronize the version guard.'
+# Resolve repository-qualified pacman targets so an Omarchy stable build can
+# never be chosen for a package that CachyOS/Arch also publishes (pacman picks
+# the highest available version, not the first repository in pacman.conf).
+# mode "core": dependency closure of omarchy + omarchy-settings.
+# mode "base": Omarchy packages in omarchy-base.packages and their dependencies,
+#              plus the repo-qualified system packages from that same list.
+# Sets OMARCHY_TARGETS and SYSTEM_TARGETS arrays.
+resolve_pacman_targets() {
+  local mode=$1 package_list=${2:-}
+  local output
+  output=$(python3 - "$mode" "$package_list" "$INSTALL_BUNDLED_APPS" "${OMARCHY_BUNDLED_PACKAGES[*]}" <<'PY'
+import re
+import subprocess
+import sys
+
+mode, package_list, bundled, bundled_arg = sys.argv[1:5]
+
+import os
+
+def run(cmd):
+    env = dict(os.environ, LC_ALL="C")
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+system_repo = {}
+for line in run(["pacman", "-Sl"]).stdout.splitlines():
+    parts = line.split()
+    if len(parts) >= 2 and parts[0] != "omarchy" and "pins" not in parts[0]:
+        system_repo.setdefault(parts[1], parts[0])
+
+omarchy_names = set(run(["pacman", "-Slq", "omarchy"]).stdout.split())
+omarchy_only = omarchy_names - set(system_repo)
+
+def parse_si(output):
+    res = {}
+    for block in output.split("\n\n"):
+        cur, key = {}, None
+        for line in block.splitlines():
+            m = re.match(r'^([A-Za-z ]+?)\s*:\s*(.*)$', line)
+            if m:
+                key = m.group(1).strip()
+                cur[key] = m.group(2).strip()
+            elif key and line.startswith(" "):
+                cur[key] += " " + line.strip()
+        name = cur.get("Name")
+        if name:
+            deps = []
+            for dep in cur.get("Depends On", "").split():
+                dm = re.match(r'^([^<>=]+?)(?:(>=|>|=)(.+))?$', dep)
+                if dm and ".so" not in dm.group(1):
+                    deps.append(dm.group(1))
+            res[name] = deps
+    return res
+
+def deps_for(names):
+    out = {}
+    names = sorted(set(names))
+    for i in range(0, len(names), 150):
+        chunk = names[i:i + 150]
+        out.update(parse_si(run(["pacman", "-Si"] + [f"omarchy/{n}" for n in chunk]).stdout))
+    return out
+
+deps = deps_for(omarchy_only)
+
+base = []
+if mode == "base":
+    with open(package_list) as f:
+        base = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    if bundled != "yes":
+        skip = set(bundled_arg.split())
+        base = [p for p in base if p not in skip]
+    if run(["pacman", "-Q", "tealdeer"]).returncode == 0:
+        base = [p for p in base if p != "tldr"]
+
+seed = {"omarchy", "omarchy-settings"} if mode == "core" else set(base) & omarchy_only
+seen = set()
+frontier = list(seed)
+while frontier:
+    p = frontier.pop()
+    if p in seen or p not in omarchy_only:
+        continue
+    seen.add(p)
+    for d in deps.get(p, []):
+        if d in omarchy_only and d not in seen:
+            frontier.append(d)
+
+own = seen
+sys_names = set()
+for p in own:
+    for d in deps.get(p, []):
+        if d in system_repo and d not in own:
+            sys_names.add(d)
+if mode == "base":
+    for p in base:
+        if p in system_repo:
+            sys_names.add(p)
+        elif p not in omarchy_only and run(["pacman", "-Q", p]).returncode != 0:
+            print(f"Warning: base package '{p}' was not found in the configured repositories", file=sys.stderr)
+
+for p in sorted(own):
+    print("omarchy/" + p)
+for p in sorted(sys_names):
+    print(system_repo[p] + "/" + p)
+PY
+) || die 'Could not resolve Omarchy package targets.'
+
+  OMARCHY_TARGETS=()
+  SYSTEM_TARGETS=()
+  local line
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    case $line in
+      omarchy/*) OMARCHY_TARGETS+=("$line") ;;
+      *) SYSTEM_TARGETS+=("$line") ;;
+    esac
+  done <<<"$output"
 }
-
-configure_version_sync() {
-  install_version_guard
-  write_version_guard_pacman_conf
-  run_version_guard
-}
-
-if [[ ${1:-} == '--apply-version-guard' ]]; then
-  [[ $# -eq 1 ]] || die 'Usage: install-omarchy-on-cachyos.sh --apply-version-guard'
-  [[ $EUID -ne 0 ]] || die 'Run this as the regular user, not with sudo.'
-  command -v sudo >/dev/null || die 'sudo is required.'
-  command -v pacman >/dev/null || die 'pacman is required.'
-
-  start_sudo_keepalive
-  PACMAN_CONF_BACKUP="${PACMAN_CONF}.before-version-guard.$(date +%Y%m%d-%H%M%S)"
-  sudo cp -a "$PACMAN_CONF" "$PACMAN_CONF_BACKUP" ||
-    die "Could not back up $PACMAN_CONF."
-  printf 'Saved: %s\n' "$PACMAN_CONF_BACKUP"
-  PACMAN_CONF_CHANGED=true
-  configure_version_sync
-  PACMAN_CONF_CHANGED=false
-  info 'Version guard applied. CachyOS remains the default repository.'
-  exit 0
-fi
 
 if [[ ${1:-} == '--apply-user-configs' ]]; then
   INSTALL_BUNDLED_APPS=yes
@@ -1438,7 +1222,7 @@ if [[ ${1:-} == '--sync-browser-theme' ]]; then
   [[ $EUID -ne 0 ]] || die 'Run this as the regular user, not with sudo.'
   command -v sudo >/dev/null || die 'sudo is required.'
   command -v pacman >/dev/null || die 'pacman is required.'
-  pacman -Q omarchy >/dev/null 2>&1 || pacman -Q omarchy-dev >/dev/null 2>&1 || die 'Omarchy is not installed.'
+  pacman -Q omarchy >/dev/null 2>&1 || die 'Omarchy is not installed.'
   command -v omarchy-theme-set-browser >/dev/null || die 'Omarchy browser theme integration is unavailable.'
 
   start_sudo_keepalive
@@ -1453,7 +1237,7 @@ if [[ ${1:-} == '--fix-sddm-first-login' ]]; then
   [[ $EUID -ne 0 ]] || die 'Run this as the regular user, not with sudo.'
   command -v sudo >/dev/null || die 'sudo is required.'
   command -v pacman >/dev/null || die 'pacman is required.'
-  pacman -Q omarchy >/dev/null 2>&1 || pacman -Q omarchy-dev >/dev/null 2>&1 || die 'Omarchy is not installed.'
+  pacman -Q omarchy >/dev/null 2>&1 || die 'Omarchy is not installed.'
   command -v sddm >/dev/null || die 'SDDM is not installed.'
 
   start_sudo_keepalive
@@ -1492,28 +1276,32 @@ fi
 
 display_manager=$(detect_display_manager)
 
-if installed_omarchy=$(pacman -Q omarchy-dev 2>/dev/null || pacman -Q omarchy 2>/dev/null); then
-  installed_name=$(awk '{print $1}' <<<"$installed_omarchy")
+if installed_omarchy=$(pacman -Q omarchy 2>/dev/null); then
   installed_version=$(awk '{print $2}' <<<"$installed_omarchy")
-  die "Omarchy ($installed_name $installed_version) is already installed. Log into Omarchy and run 'omarchy update' to upgrade it safely."
+  die "Omarchy $installed_version is already installed. Log into Omarchy and run 'omarchy update' to upgrade it safely."
 fi
 if grep -q '^\[omarchy\]' "$PACMAN_CONF"; then
   die "An [omarchy] repository is already configured in $PACMAN_CONF. Inspect it and rerun; no changes made."
 fi
 
 cat <<'NOTICE'
-This installs Omarchy's official edge packages on this existing CachyOS
+This installs Omarchy's official stable packages on this existing CachyOS
 installation. It does NOT format or repartition disks and does NOT uninstall
 your existing desktop or switch an enabled display manager. Omarchy 4.6 uses
 greetd (with Omarchy's native login screen) instead of SDDM.
 
-It also installs Omarchy's base package set, backs up and applies Omarchy's
-defaults to this existing user's home, and runs Omarchy user provisioning.
-You can optionally skip Omarchy's bundled apps/tools (the same optional app
-list as Omarchy's "Remove preinstalled apps"); core Omarchy packages are still
-installed either way. Matching user config files are replaced after being backed
-up under ~/.local/backups/. Make a verified backup and Snapper snapshot first.
-Later Omarchy upgrades must be done with `omarchy update`.
+Only the packages Omarchy owns are taken from pkgs.omarchy.org/stable;
+everything Arch publishes is installed from CachyOS rolling repositories.
+After installation the [omarchy] repository is disabled so Omarchy's frozen
+stable desktop stays calm while CachyOS keeps updating the rest of the system.
+
+It also backs up and applies Omarchy's defaults to this existing user's home
+and runs Omarchy user provisioning. You can optionally skip Omarchy's bundled
+apps/tools (the same optional app list as Omarchy's "Remove preinstalled
+apps"); core Omarchy packages are still installed either way. Matching user
+config files are replaced after being backed up under ~/.local/backups/.
+Make a verified backup and Snapper snapshot first. Later system upgrades use
+`omarchy update`.
 NOTICE
 
 case $display_manager in
@@ -1565,49 +1353,33 @@ sudo cp -a "$PACMAN_CONF" "$backup"
 PACMAN_CONF_BACKUP=$backup
 printf 'Saved: %s\n' "$backup"
 
-ui_step 10 "Importando llave y confiando repositorio Omarchy"
+ui_step 10 "Actualizando CachyOS y preparando repositorios"
+info 'Refreshing and upgrading existing CachyOS packages before installing Omarchy'
+sudo pacman -Syy
+sudo pacman -Su
+
 info 'Importing and locally trusting the Omarchy repository signing key'
 sudo pacman-key --recv-keys "$OMARCHY_KEY_FINGERPRINT" --keyserver keys.openpgp.org
 sudo pacman-key --lsign-key "$OMARCHY_KEY_FINGERPRINT"
 
-# CachyOS stays the default repository so its optimized builds keep being
-# used. The pin repository is placed before it only for deliberate overrides,
-# and [omarchy] goes last to supply the packages CachyOS does not publish.
-ui_step 18 "Configurando repositorios (CachyOS por defecto, Omarchy al final)"
-info 'Configuring repositories: CachyOS default, Omarchy last, pin repository first'
-PACMAN_CONF_CHANGED=true
-install_version_guard
-write_version_guard_pacman_conf
-
 configure_limine_update_compatibility
 
-ui_step 35 "Refrescando bases de paquetes y verificando release"
-info 'Refreshing package databases and checking the official Omarchy edge release'
+ui_step 30 "Habilitando repositorio Omarchy stable para la instalación"
+info "Enabling the official Omarchy stable repository: $OMARCHY_REPO"
+PACMAN_CONF_CHANGED=true
+enable_omarchy_repo
 sudo pacman -Syy
-package_name=""
-if package_metadata=$(LC_ALL=C pacman -Si omarchy-dev 2>/dev/null); then
-  package_name="omarchy-dev"
-elif package_metadata=$(LC_ALL=C pacman -Si omarchy 2>/dev/null); then
-  package_name="omarchy"
-else
-  die 'Could not find omarchy-dev or omarchy in the configured repositories.'
-fi
 
+package_metadata=$(LC_ALL=C pacman -Si omarchy/omarchy) ||
+  die 'Could not find omarchy in the official [omarchy] stable repository.'
 package_repo=$(awk -F: '$1 ~ /^Repository[[:space:]]*$/ { sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit }' <<<"$package_metadata")
 repo_version=$(awk -F: '$1 ~ /^Version[[:space:]]*$/ { sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit }' <<<"$package_metadata")
 [[ $package_repo == omarchy ]] || die "Expected the official [omarchy] repository, found '${package_repo:-none}'."
 [[ -n $repo_version ]] || die 'Could not determine the Omarchy package version.'
-
-if [[ $package_name == "omarchy-dev" ]]; then
-  if (( $(vercmp "$repo_version" "$MIN_OMARCHY_DEV_VERSION") < 0 )); then
-    die "The official edge repository offers $package_name $repo_version; this installer requires $MIN_OMARCHY_DEV_VERSION or newer. No system upgrade was started."
-  fi
-else
-  if (( $(vercmp "$repo_version" "$MIN_OMARCHY_VERSION") < 0 )); then
-    die "The official repository offers $package_name $repo_version; this installer requires $MIN_OMARCHY_VERSION or newer. No system upgrade was started."
-  fi
+if (( $(vercmp "$repo_version" "$MIN_OMARCHY_VERSION") < 0 )); then
+  die "The official stable repository offers omarchy $repo_version; this installer requires $MIN_OMARCHY_VERSION or newer. No system upgrade was started."
 fi
-info "Official Omarchy edge version selected: $package_name $repo_version"
+info "Official Omarchy stable version selected: $repo_version"
 
 pacman_args=()
 skel_alacritty='/etc/skel/.config/alacritty/alacritty.toml'
@@ -1625,168 +1397,26 @@ EOF
   pacman_args+=(--overwrite "${skel_alacritty#/}")
 fi
 
-resolve_omarchy_dep_overrides() {
-  # When a transitive dependency inside [omarchy] requires a newer rebuild of a
-  # shared package (e.g. omarchy-splashd -> aquamarine>=0.16.0-2.3 while
-  # cachyos-extra-v3 carries 0.16.0-2.1), another dep (e.g. hyprland) can pull
-  # the older CachyOS candidate into the transaction first and cause libalpm to
-  # fail resolution. Explicitly prefixing those packages with omarchy/ lets the
-  # transaction pick the required version while keeping CachyOS default for all
-  # other packages.
-  local -a targets=("$@")
-  ((${#targets[@]})) || return 0
-  command -v python3 >/dev/null 2>&1 || return 0
+ui_step 52 "Instalando paquetes propios de Omarchy (stable)"
+info 'Installing the core Omarchy packages from stable, with CachyOS dependencies'
+resolve_pacman_targets core
+sudo pacman -S --needed --ask=4 "${pacman_args[@]}" -- "${OMARCHY_TARGETS[@]}" "${SYSTEM_TARGETS[@]}"
 
-  python3 - "${targets[@]}" <<'PY'
-import os
-import re
-import subprocess
-import sys
-
-def run(cmd):
-    env = os.environ.copy()
-    env["LC_ALL"] = "C"
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)
-
-def parse_si(output):
-    blocks = []
-    cur = {}
-    last_key = None
-    for line in output.splitlines():
-        if not line.strip():
-            if cur:
-                blocks.append(cur)
-                cur = {}
-                last_key = None
-            continue
-        m = re.match(r'^([A-Za-z ]+?)\s*:\s*(.*)$', line)
-        if m:
-            last_key = m.group(1).strip()
-            cur[last_key] = m.group(2).strip()
-        elif last_key and line.startswith(' '):
-            cur[last_key] = (cur[last_key] + ' ' + line.strip()).strip()
-    if cur:
-        blocks.append(cur)
-    return blocks
-
-def vercmp(a, b):
-    r = run(["vercmp", a, b])
-    return int(r.stdout.strip()) if r.returncode == 0 else 0
-
-def satisfies(ver, op, req):
-    if op == '=' and '-' not in req and '-' in ver:
-        ver = ver.split('-', 1)[0]
-    c = vercmp(ver, req)
-    if op == '>=': return c >= 0
-    if op == '>':  return c > 0
-    if op == '=':  return c == 0
-    return True
-
-om_list = set(run(["pacman", "-Slq", "omarchy"]).stdout.split())
-if not om_list:
-    sys.exit(0)
-
-om_info = {}
-def get_om_info(names):
-    missing = [n for n in names if n in om_list and n not in om_info]
-    if not missing:
-        return
-    r = run(["pacman", "-Si"] + [f"omarchy/{n}" for n in missing])
-    for blk in parse_si(r.stdout):
-        name = blk.get("Name")
-        if name:
-            om_info[name] = blk
-
-def get_default_and_om_versions(name):
-    r = run(["pacman", "-Si", name])
-    def_ver = om_ver = None
-    for blk in parse_si(r.stdout):
-        repo = blk.get("Repository")
-        ver = blk.get("Version")
-        if blk.get("Name") != name or not repo or not ver:
-            continue
-        if repo == "omarchy":
-            om_ver = ver
-        elif repo != "omarchy-cachyos-pins" and def_ver is None:
-            def_ver = ver
-    return def_ver, om_ver
-
-seen = set()
-frontier = [t for t in sys.argv[1:] if t in om_list]
-overrides = []
-overrides_set = set()
-version_cache = {}
-
-while frontier:
-    get_om_info(frontier)
-    next_frontier = []
-    for pkg in frontier:
-        if pkg in seen:
-            continue
-        seen.add(pkg)
-        blk = om_info.get(pkg)
-        if not blk:
-            continue
-        deps_raw = blk.get("Depends On", "")
-        if not deps_raw or deps_raw == "None":
-            continue
-        for dep in deps_raw.split():
-            m = re.match(r'^([^<>=]+?)(?:(>=|>|=)(.+))?$', dep)
-            if not m:
-                continue
-            dname, op, req = m.groups()
-            if '.so' in dname:
-                continue
-            if op and dname in om_list:
-                if dname not in version_cache:
-                    version_cache[dname] = get_default_and_om_versions(dname)
-                def_ver, om_ver = version_cache[dname]
-                if def_ver and om_ver and not satisfies(def_ver, op, req) and satisfies(om_ver, op, req):
-                    if dname not in overrides_set:
-                        overrides_set.add(dname)
-                        overrides.append(f"omarchy/{dname}")
-            if dname in om_list and dname not in seen:
-                next_frontier.append(dname)
-    frontier = next_frontier
-
-for o in overrides:
-    print(o)
-PY
-}
-
-# Upgrade CachyOS first in its own transaction, then install Omarchy with any
-# required versioned dependency overrides from [omarchy] listed first.
-ui_step 42 "Actualizando sistema base de CachyOS"
-info 'Upgrading existing CachyOS packages before installing Omarchy'
-sudo pacman -Su
-
-if [[ $package_name == "omarchy-dev" ]]; then
-  target_packages=(omarchy-dev omarchy-settings-dev)
-else
-  target_packages=(omarchy)
-fi
-mapfile -t omarchy_dep_overrides < <(resolve_omarchy_dep_overrides "${target_packages[@]}")
-if ((${#omarchy_dep_overrides[@]})); then
-  info "Selecting required newer package(s) from [omarchy]: ${omarchy_dep_overrides[*]}"
-fi
-
-ui_step 52 "Instalando paquetes de Omarchy"
-info "Installing $package_name"
-sudo pacman -S --needed --ask=4 "${pacman_args[@]}" "${omarchy_dep_overrides[@]}" "${target_packages[@]}"
-
-installed_omarchy=$(pacman -Q "$package_name" 2>/dev/null | awk '{print $2}')
-[[ -n $installed_omarchy ]] || die "Package $package_name was not found after the package transaction."
+installed_omarchy=$(pacman -Q omarchy 2>/dev/null | awk '{print $2}')
+[[ -n $installed_omarchy ]] || die 'Package omarchy was not found after the package transaction.'
 ui_step 62 "Paquetes Omarchy instalados"
-info "Installed Omarchy package version: $package_name $installed_omarchy"
+info "Installed Omarchy stable version: $installed_omarchy"
 
-# Now that the final repo order is active, pin anything installed at a newer
-# version than the CachyOS candidate. Doing this earlier would compare against
-# Omarchy's candidate and leave the next update printing warnings.
-ui_step 70 "Sincronizando guardián de versiones"
-run_version_guard
+ui_step 70 "Instalando paquetes base y aplicando defaults"
+printf '\nApplying Omarchy defaults and provisioning this existing user.\n'
+sync_existing_user_configs yes
+
+ui_step 74 "Deshabilitando repositorio Omarchy (CachyOS rolling al día)"
+info 'Disabling [omarchy] so CachyOS rolling builds stay authoritative'
+disable_omarchy_repo
 PACMAN_CONF_CHANGED=false
 
-ui_step 72 "Verificando archivos de arranque (Limine/UKI)"
+ui_step 84 "Verificando archivos de arranque (Limine/UKI)"
 configure_unencrypted_initramfs_hooks
 if ! rebuild_limine_boot_files; then
   die 'Limine boot-file preparation did not complete. Do not reboot until the reported issue is fixed.'
@@ -1798,9 +1428,6 @@ else
   printf '\nWarning: the Omarchy Wayland session entry was not found.\n' >&2
 fi
 
-ui_step 78 "Aplicando defaults y provisionando usuario"
-printf '\nApplying Omarchy defaults and provisioning this existing user.\n'
-sync_existing_user_configs yes
 offer_enable_sddm_if_no_manager "$display_manager"
 
 final_display_manager=$(detect_display_manager)
@@ -1821,11 +1448,13 @@ fi
 
 cat <<'DONE'
 
-Omarchy packages and user defaults are installed. Existing desktops and
-enabled display managers were left in place. Log out and choose the Omarchy
-Wayland session in a compatible display manager.
+Omarchy stable packages and user defaults are installed. The [omarchy]
+repository is disabled so CachyOS rolling builds stay authoritative for all
+Arch packages. Existing desktops and enabled display managers were left in
+place. Log out and choose the Omarchy Wayland session in a compatible display
+manager.
 
-For future Omarchy updates, use `omarchy update` from an Omarchy session.
+For future system updates, use `omarchy update` from an Omarchy session.
 DONE
 
 case $final_display_manager in

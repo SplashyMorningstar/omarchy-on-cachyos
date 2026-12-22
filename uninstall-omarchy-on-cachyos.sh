@@ -383,17 +383,18 @@ if ((${#existing_paths[@]})); then
   fi
 fi
 
-if grep -Eq '^\[(omarchy|omarchy-cachyos-pins)\]' "$PACMAN_CONF"; then
+if grep -Eq '^\[(omarchy|omarchy-cachyos-pins)\]|^# >>> omarchy-on-cachyos$' "$PACMAN_CONF"; then
   ui_step 65 "Restaurando configuración de pacman/repos"
-info 'Removing the [omarchy] and version guard repository configuration'
+  info 'Removing the Omarchy repository configuration'
   conf_backup="${PACMAN_CONF}.before-omarchy-uninstall.$(date +%Y%m%d-%H%M%S)"
   sudo cp -a "$PACMAN_CONF" "$conf_backup"
   temporary_conf=$(mktemp)
   awk '
+    /^# >>> omarchy-on-cachyos$/ { skipping = 1; next }
+    /^# <<< omarchy-on-cachyos$/ { skipping = 0; in_omarchy = 0; next }
+    skipping { next }
     /^\[[^]]+\]/ {
       in_omarchy = ($0 == "[omarchy]" || $0 == "[omarchy-cachyos-pins]")
-      if (!in_omarchy) print
-      next
     }
     !in_omarchy { print }
   ' "$PACMAN_CONF" >"$temporary_conf"
@@ -402,19 +403,6 @@ info 'Removing the [omarchy] and version guard repository configuration'
   printf 'Saved pacman.conf backup: %s\n' "$conf_backup"
 fi
 
-if [[ -e /usr/local/bin/omarchy-cachyos-version-check ]]; then
-  ui_step 80 "Eliminando guardián de versiones"
-info 'Removing the CachyOS/Omarchy version guard'
-  sudo rm -f -- /usr/local/bin/omarchy-cachyos-version-check
-fi
-for hook_file in \
-  /etc/skel/.config/omarchy/hooks/post-update.d/omarchy-cachyos-version-check \
-  "$HOME/.config/omarchy/hooks/post-update.d/omarchy-cachyos-version-check"; do
-  [[ -e $hook_file ]] && sudo rm -f -- "$hook_file"
-done
-for state_path in "$INSTALL_STATE_DIR/version-check.conf" "$INSTALL_STATE_DIR/pins"; do
-  [[ -e $state_path ]] && sudo rm -rf -- "$state_path"
-done
 
 if sudo pacman-key --list-keys "$OMARCHY_KEY_FINGERPRINT" >/dev/null 2>&1; then
   ui_step 92 "Eliminando llave de firma Omarchy"

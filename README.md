@@ -1,22 +1,22 @@
-# Omarchy on CachyOS
+# Omarchy on CachyOS (Experimental)
 
-An unofficial, community-maintained installer that adds Omarchy 4 to an **existing CachyOS x86_64 system** — no formatting, no repartitioning, no bootloader replacement. It uses Omarchy's official edge packages (`omarchy-dev`) so rolling CachyOS and Arch packages stay synchronized. It is not an official Omarchy installer or a replacement for the ISO.
+An experimental, unofficial, community-maintained installer that adds Omarchy 4 to an **existing CachyOS x86_64 system** — no formatting, no repartitioning, no bootloader replacement. It installs Omarchy's **stable** packages only for what Omarchy owns, while CachyOS/Arch rolling supplies everything Arch publishes. It is not an official Omarchy installer or a replacement for the ISO.
 
 ## What it does
 
 - Installs on an already working CachyOS system: it does not format disks, partition, or install a bootloader.
-- Keeps **CachyOS as the default package source**, so its optimized builds keep being used; `[omarchy]` is added last for the packages it owns.
-- Runs a full system upgrade, installs Omarchy's base packages, and provisions the Wayland session. Existing desktops and display managers are preserved; Omarchy login (greetd) or SDDM is only enabled after confirmation if none is active. GDM, LightDM, and Ly are best-effort.
+- Installs the core Omarchy desktop from `[omarchy]` stable (`https://pkgs.omarchy.org/stable/$arch`) and takes **every Arch-published dependency** (Hyprland, aquamarine, wlroots, quickshell, greetd, WirePlumber, etc.) from CachyOS rolling repositories. Packages are selected with explicit `repo/package` targets, so repository ordering cannot accidentally pull an older frozen Omarchy build over a rolling CachyOS build.
+- **Disables `[omarchy]` after installation** (the block is left commented in `/etc/pacman.conf` with instructions to re-enable it). There is no version guard, no local `pins` repository, no `TrustAll`, no `IgnorePkg` changes, and no automatic `pacman -S` hooks.
+- Runs a full CachyOS upgrade first, installs Omarchy's base packages, and provisions the Wayland session. Existing desktops and display managers are preserved; Omarchy login (greetd) or SDDM is only enabled after confirmation if none is active. GDM, LightDM, and Ly are best-effort.
 - Optionally skips Omarchy's bundled apps/tools (same optional package list as Omarchy's "Remove preinstalled apps"); core Omarchy packages are still installed either way.
 - Backs up files it replaces under `~/.local/backups/`. Use a dedicated user if you want to isolate Omarchy from KDE or another desktop.
-- Installs a small version guard that keeps the two repositories aligned and protects deliberate package choices. It runs on the **edge** channel (`omarchy-dev`) and refreshes the guard automatically on every run.
 
 ## Requirements
 
 - CachyOS on **x86_64**; other Arch-based distributions are rejected.
 - Btrfs root (`/`) and Snapper with a configuration named `root`. Verify that snapshots and rollback actually work.
 - A regular user with working `sudo`. Do not run the installer as root: it asks for authentication once and keeps that authorization alive.
-- A Wayland-capable display manager, or willingness to enable SDDM when prompted.
+- A Wayland-capable display manager, or willingness to enable greetd/SDDM when prompted.
 - Internet access and enough free space for a full upgrade and Omarchy's base packages.
 - A separate, verified backup of important files. The installer's config backup is not a substitute for a system/data backup.
 
@@ -41,9 +41,7 @@ For updates, use `omarchy update` from the Omarchy session.
 
 ## Repositories and versions
 
-CachyOS stays first as the default source. A small local `omarchy-cachyos-pins` repository is placed before it for packages kept at a deliberately different version, and `[omarchy]` is added last for the packages it owns. The guard installed by the installer runs after every `omarchy update` and is refreshed automatically on each installer run.
-
-The policy file is `/var/lib/omarchy-on-cachyos/version-check.conf`.
+CachyOS stays the default package source throughout. `[omarchy]` stable is enabled temporarily to install only the packages Omarchy owns (desktop scripts, settings, themes, keyring and Omarchy apps), and disabled once the install finishes so day-to-day updates never replace CachyOS rolling builds with frozen stable packages. To receive Omarchy stable package updates later, uncomment the three `[omarchy]` lines at the bottom of `/etc/pacman.conf` — knowingly reintroducing the stable/rolling overlap this layout avoids by default.
 
 ## Uninstall
 
@@ -53,11 +51,12 @@ Run as your regular user from the repository directory:
 ./uninstall-omarchy-on-cachyos.sh
 ```
 
-It asks for confirmation, archives Omarchy-specific user data, and removes Omarchy packages, its repository, signing key, and guard. Other desktops and shared dependencies are preserved, and bootloader settings are not changed. Reverting SDDM/default-target changes or deleting archived data requires separate confirmation.
+It asks for confirmation, archives Omarchy-specific user data, and removes Omarchy packages, its repository block, and signing key. Other desktops and shared dependencies are preserved, and bootloader settings are not changed. Reverting greetd/SDDM/default-target changes or deleting archived data requires separate confirmation.
 
-## Things it does not do
+## Important limitations
 
-- Format disks, install a bootloader, or change firmware boot order. Custom Limine entry names and snapshot recovery remain the user's responsibility.
-- Replace existing desktops or display-manager configuration.
-- Replace `omarchy update` as the supported updater.
-- Refresh Limine UKIs via `sudo mkinitcpio -P`; use `sudo limine-mkinitcpio`, then verify with `limine-list` and `limine-snapper-info` before rebooting.
+- **Experimental and unofficial.** Keep an external backup; Btrfs/Snapper alone do not guarantee recovery.
+- Omarchy's own packages stay at the stable version they were installed with, while CachyOS libraries keep rolling. If a future CachyOS ABI change breaks a stable Omarchy component, re-enable `[omarchy]` or wait for a newer stable release.
+- Use `omarchy update` from the Omarchy session. Do not bypass its migration flow by rerunning this installer or using `pacman -Syu` directly.
+- If Limine is used, `sudo mkinitcpio -P` alone does not refresh Limine's UKIs. Use `sudo limine-mkinitcpio`, then verify with `limine-list` and `limine-snapper-info`. Do not reboot after a reported build error.
+- The installer does not format disks, remove other desktops, install a bootloader, or change firmware boot order. Custom Limine entry names and snapshot recovery remain the user's responsibility.
