@@ -30,54 +30,211 @@ LIMINE_UPDATE_REQUIRED=false
 LIMINE_SNAPSHOT_SYNC_TARGETED=false
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-info() { printf '\n==> %s\n' "$*"; }
+info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_ACCENT")" "$(ui_fg "$UI_FG")" "$*" "$(ui_rst)"; else printf '\n==> %s\n' "$*"; fi; }
 
-confirm() {
-  local prompt=$1 default=${2:-no} answer
+# --- Omarchy-style UI (visual only) ---
+UI_ACTIVE=false
+UI_MODE="install"
+UI_PERCENT=0
+UI_STATUS="Preparando..."
+UI_THEME_NAME="tokyo-night"
+UI_BG="#1a1b26"; UI_FG="#a9b1d6"; UI_ACCENT="#7aa2f7"; UI_ACCENT2="#9ece6a"; UI_MUTED="#414868"
+UI_HEADER_LINES=0
+UI_LOGO_LINES=()
+if [[ -r /usr/share/omarchy/logo.txt ]]; then
+  mapfile -t UI_LOGO_LINES < /usr/share/omarchy/logo.txt
+else
+  mapfile -t UI_LOGO_LINES <<'LOGO'
+                 ▄▄▄
+ ▄█████▄    ▄███████████▄    ▄███████   ▄███████   ▄███████   ▄█   █▄    ▄█   █▄
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   ███  ███   ███  ███   ███
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   █▀   ███   ███  ███   ███
+███   ███  ███   ███   ███ ▄███▄▄▄███ ▄███▄▄▄██▀  ███       ▄███▄▄▄███▄ ███▄▄▄███
+███   ███  ███   ███   ███ ▀███▀▀▀███ ▀███▀▀▀▀    ███      ▀▀███▀▀▀███  ▀▀▀▀▀▀███
+███   ███  ███   ███   ███  ███   ███ ██████████  ███   █▄   ███   ███  ▄██   ███
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   ███  ███   ███  ███   ███
+ ▀█████▀    ▀█   ███   █▀   ███   █▀   ███   ███  ███████▀   ███   █▀    ▀█████▀
+                                       ███   █▀
+LOGO
+fi
 
-  while true; do
-    if [[ $default == yes ]]; then
-      read -r -p "$prompt [Y/n]: " answer
-    else
-      read -r -p "$prompt [y/N]: " answer
-    fi
+ui_hex_rgb() { local hex="${1#\#}"; printf '%d;%d;%d' "0x${hex:0:2}" "0x${hex:2:2}" "0x${hex:4:2}"; }
+ui_fg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"; }
+ui_bg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[48;2;%sm' "$c"; }
+ui_rst() { printf '\033[0m'; $UI_ACTIVE && printf '%s%s' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_FG")" || true; }
+ui_repeat() { local n=$1 ch=$2 out=""; while (( ${#out} < n )); do out+="$ch"; done; printf '%s' "${out:0:n}"; }
+ui_cols() { tput cols 2>/dev/null || echo 100; }
+ui_lines() { tput lines 2>/dev/null || echo 30; }
 
-    case ${answer,,} in
-      y|yes) return 0 ;;
-      n|no) return 1 ;;
-      '')
-        if [[ $default == yes ]]; then
-          return 0
-        else
-          return 1
-        fi
-        ;;
-      *) printf 'Please answer yes or no.\n' >&2 ;;
-    esac
-  done
+ui_is_dark_theme() {
+  local file="$1" mode bg r g b lum
+  mode=$(awk -F= '/^mode[[:space:]]*=/{gsub(/[ "]/,"",$2); print tolower($2); exit}' "$file" 2>/dev/null || true)
+  [[ "$mode" == "light" ]] && return 1
+  [[ "$mode" == "dark" ]] && return 0
+  bg=$(awk -F= '/^background[[:space:]]*=/{gsub(/[ "]/,"",$2); print $2; exit}' "$file" 2>/dev/null || true)
+  if [[ $bg =~ ^#([0-9a-fA-F]{6})$ ]]; then
+    r=$((16#${BASH_REMATCH[1]:0:2})); g=$((16#${BASH_REMATCH[1]:2:2})); b=$((16#${BASH_REMATCH[1]:4:2}))
+    lum=$(( (r*299 + g*587 + b*114) / 1000 ))
+    (( lum < 140 )) && return 0 || return 1
+  fi
+  return 0
 }
 
-stop_sudo_keepalive() {
-  if [[ -n $SUDO_KEEPALIVE_PID ]]; then
-    kill "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
-    wait "$SUDO_KEEPALIVE_PID" 2>/dev/null || true
-    SUDO_KEEPALIVE_PID=""
+ui_read_theme() {
+  local file="$1" key val
+  while IFS='=' read -r key val; do
+    key="${key// /}"; val="${val# }"; val="${val%% }"; val="${val//\"/}"; val="${val//\'/}"
+    [[ $val =~ ^#[0-9a-fA-F]{6}$ ]] || continue
+    case "$key" in
+      background) UI_BG="$val" ;;
+      foreground) UI_FG="$val" ;;
+      accent) UI_ACCENT="$val" ;;
+      green) UI_ACCENT2="$val" ;;
+      muted|selection) [[ $key == "muted" ]] && UI_MUTED="$val" ;;
+    esac
+  done < <(grep -E '^(background|foreground|accent|green|muted)[[:space:]]*=' "$file" 2>/dev/null || true)
+}
+
+ui_pick_theme() {
+  local -a themes=() f choice
+  if [[ -d /usr/share/omarchy/themes ]]; then
+    while IFS= read -r -d '' f; do ui_is_dark_theme "$f" && themes+=("$f"); done < <(find /usr/share/omarchy/themes -mindepth 2 -maxdepth 2 -name colors.toml -print0 2>/dev/null)
+  fi
+  if (( ${#themes[@]} > 0 )); then
+    choice="${themes[RANDOM % ${#themes[@]}]}"
+    UI_THEME_NAME="$(basename "$(dirname "$choice")")"
+    ui_read_theme "$choice"
+  else
+    UI_THEME_NAME="tokyo-night"
   fi
 }
 
-on_exit() {
-  local status=$?
-  stop_sudo_keepalive
+ui_apply_theme() {
+  $UI_ACTIVE || return 0
+  local bgc; bgc=$(ui_hex_rgb "$UI_BG")
+  printf '\033]10;rgb:%02x/%02x/%02x\007' "0x${UI_FG:1:2}" "0x${UI_FG:3:2}" "0x${UI_FG:5:2}" 2>/dev/null || true
+  printf '\033]11;rgb:%02x/%02x/%02x\007' "0x${UI_BG:1:2}" "0x${UI_BG:3:2}" "0x${UI_BG:5:2}" 2>/dev/null || true
+  printf '\033]12;rgb:%02x/%02x/%02x\007' "0x${UI_ACCENT:1:2}" "0x${UI_ACCENT:3:2}" "0x${UI_ACCENT:5:2}" 2>/dev/null || true
+  printf '\033[48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
+}
 
+ui_center_pad() {
+  local text="$1" cols width
+  cols=$(ui_cols)
+  width=$(python3 - "$text" <<'PY'
+import sys,unicodedata
+s=sys.argv[1]; n=0
+for c in s:
+    if unicodedata.east_asian_width(c) in ('W','F'): n+=2
+    elif unicodedata.combining(c): pass
+    else: n+=1
+print(n)
+PY
+  )
+  ui_repeat $(( (cols - width) / 2 )) " "
+}
+
+ui_draw() {
+  $UI_ACTIVE || return 0
+  local percent="$UI_PERCENT" status="$UI_STATUS" cols logo_width=0 line lw
+  local fill_percent=$percent
+  [[ "$UI_MODE" == "uninstall" ]] && fill_percent=$((100 - percent))
+  cols=$(ui_cols)
+  tput cup 0 0 2>/dev/null || printf '\033[H'
+  for line in "${UI_LOGO_LINES[@]}"; do
+    lw=$(python3 - "$line" <<'PY'
+import sys,unicodedata
+s=sys.argv[1]; n=0
+for c in s:
+    if unicodedata.east_asian_width(c) in ('W','F'): n+=2
+    elif unicodedata.combining(c): pass
+    else: n+=1
+print(n)
+PY
+)
+    (( lw > logo_width )) && logo_width=$lw
+  done
+  (( logo_width > cols-4 )) && logo_width=$((cols-4))
+  local pad=$(( (cols - logo_width) / 2 )); (( pad < 0 )) && pad=0
+  local padstr; padstr=$(ui_repeat "$pad" " ")
+  printf '%s%*s\033[K\n' "$(ui_bg "$UI_BG")" "$cols" ""
+  local i=0 total=${#UI_LOGO_LINES[@]}
+  for line in "${UI_LOGO_LINES[@]}"; do
+    printf '%s%s' "$(ui_bg "$UI_BG")" "$padstr"
+    python3 - "$line" "$fill_percent" "$i" "$total" "$UI_ACCENT2" "$UI_ACCENT" "$UI_MUTED" "$UI_BG" <<'PY'
+import sys
+s=sys.argv[1]; percent=int(sys.argv[2]); row=int(sys.argv[3]); total=int(sys.argv[4])
+acc2,acc,mut,bg=sys.argv[5:9]
+def hr(h): h=h.lstrip('#'); return f"{int(h[0:2],16)};{int(h[2:4],16)};{int(h[4:6],16)}"
+filled_rows=(percent/100.0)*total; from_bottom=(total-1-row)
+if percent>=100: color=acc2
+elif percent<=0: color=mut
+elif from_bottom < int(filled_rows): color=acc2
+elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color=acc
+else: color=mut
+for c in s: sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{c}")
+sys.stdout.write('\033[K')
+PY
+    printf '\n'
+    ((i++)) || true
+  done
+  local bar_width=$logo_width; (( bar_width < 20 )) && bar_width=$((cols-10)); (( bar_width > cols-4 )) && bar_width=$((cols-4))
+  local bpad; bpad=$(( (cols-bar_width)/2 )); (( bpad < 0 )) && bpad=0
+  local bpadstr; bpadstr=$(ui_repeat "$bpad" " ")
+  local filled=$(( bar_width * fill_percent / 100 )); local empty=$(( bar_width - filled ))
+  printf '%s%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$bpadstr" "$(ui_fg "$UI_ACCENT2")" "$(ui_repeat "$filled" "█")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$empty" "░")"
+  local info_line; info_line=$(printf ' %3d%%  •  tema: %s  •  %s ' "$percent" "$UI_THEME_NAME" "$UI_MODE")
+  local ip; ip=$(ui_center_pad "$info_line")
+  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$ip" "$(ui_fg "$UI_ACCENT")" "$info_line" "$(ui_rst)"
+  local sp; sp=$(ui_center_pad "$status")
+  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$sp" "$(ui_fg "$UI_FG")" "$status" "$(ui_rst)"
+  printf '%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$cols" "─")"
+  ui_rst
+  tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+}
+
+ui_step() {
+  local percent="$1" status="$2"
+  UI_PERCENT="$percent"
+  UI_STATUS="$status"
+  if $UI_ACTIVE; then ui_draw; else info "$status"; fi
+}
+
+ui_cleanup() {
+  local status=$?
+  if $UI_ACTIVE; then
+    tput sgr0 2>/dev/null || true
+    tput cnorm 2>/dev/null || true
+    local lines; lines=$(ui_lines)
+    tput csr 0 "$((lines-1))" 2>/dev/null || true
+    printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+  fi
+  stop_sudo_keepalive
   if ((status != 0)) && [[ $PACMAN_CONF_CHANGED == true && -n $PACMAN_CONF_BACKUP && -f $PACMAN_CONF_BACKUP ]]; then
     printf '\nInstall failed. Restoring pacman.conf from %s\n' "$PACMAN_CONF_BACKUP" >&2
-    sudo cp -a "$PACMAN_CONF_BACKUP" "$PACMAN_CONF" ||
-      printf 'Warning: could not restore pacman.conf; restore it manually from %s.\n' "$PACMAN_CONF_BACKUP" >&2
+    sudo cp -a "$PACMAN_CONF_BACKUP" "$PACMAN_CONF" || printf 'Warning: could not restore pacman.conf; restore it manually from %s.\n' "$PACMAN_CONF_BACKUP" >&2
   fi
-
   return "$status"
 }
-trap on_exit EXIT
+
+ui_init() {
+  UI_MODE="$1"
+  [[ -t 1 ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  UI_ACTIVE=true
+  ui_pick_theme
+  ui_apply_theme
+  UI_HEADER_LINES=$(( 1 + ${#UI_LOGO_LINES[@]} + 4 ))
+  tput clear 2>/dev/null || printf '\033[2J\033[H'
+  tput civis 2>/dev/null || true
+  local lines; lines=$(ui_lines)
+  tput csr "$UI_HEADER_LINES" "$((lines-1))" 2>/dev/null || true
+  tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+  ui_draw
+}
+
+
+trap ui_cleanup EXIT
 
 start_sudo_keepalive() {
   if [[ -n $SUDO_KEEPALIVE_PID ]] && kill -0 "$SUDO_KEEPALIVE_PID" 2>/dev/null; then
@@ -1084,17 +1241,21 @@ esac
 confirm 'Continue with the installation?' no || die 'Cancelled; no changes made.'
 
 start_sudo_keepalive
+ui_init "install"
+ui_step 2 "Verificando Snapper y preparando instalación"
 
 if ! sudo snapper -c root list-configs 2>/dev/null | grep -q '^root '; then
   die 'Btrfs is present, but a Snapper config named root was not detected. Configure and test Snapper snapshots first; no system changes were made.'
 fi
 
+ui_step 5 "Guardando respaldo de pacman.conf"
 info 'Saving pacman configuration backup'
 backup="${PACMAN_CONF}.before-omarchy.$(date +%Y%m%d-%H%M%S)"
 sudo cp -a "$PACMAN_CONF" "$backup"
 PACMAN_CONF_BACKUP=$backup
 printf 'Saved: %s\n' "$backup"
 
+ui_step 10 "Importando llave y confiando repositorio Omarchy"
 info 'Importing and locally trusting the Omarchy repository signing key'
 sudo pacman-key --recv-keys "$OMARCHY_KEY_FINGERPRINT" --keyserver keys.openpgp.org
 sudo pacman-key --lsign-key "$OMARCHY_KEY_FINGERPRINT"
@@ -1102,6 +1263,7 @@ sudo pacman-key --lsign-key "$OMARCHY_KEY_FINGERPRINT"
 # CachyOS stays the default repository so its optimized builds keep being
 # used. The pin repository is placed before it only for deliberate overrides,
 # and [omarchy] goes last to supply the packages CachyOS does not publish.
+ui_step 18 "Configurando repositorios (CachyOS por defecto, Omarchy al final)"
 info 'Configuring repositories: CachyOS default, Omarchy last, pin repository first'
 PACMAN_CONF_CHANGED=true
 install_version_guard
@@ -1109,7 +1271,9 @@ write_version_guard_pacman_conf
 
 configure_limine_update_compatibility
 
+ui_step 30 "Sincronizando sistema e instalando Omarchy"
 info 'Synchronizing the system and installing Omarchy (full Arch upgrade required)'
+ui_step 35 "Refrescando bases de paquetes y verificando release"
 info 'Refreshing package databases and checking the official Omarchy edge release'
 sudo pacman -Syy
 package_name=""
@@ -1161,14 +1325,17 @@ fi
 
 installed_omarchy=$(pacman -Q "$package_name" 2>/dev/null | awk '{print $2}')
 [[ -n $installed_omarchy ]] || die "Package $package_name was not found after the package transaction."
+ui_step 62 "Paquetes Omarchy instalados"
 info "Installed Omarchy package version: $package_name $installed_omarchy"
 
 # Now that the final repo order is active, pin anything installed at a newer
 # version than the CachyOS candidate. Doing this earlier would compare against
 # Omarchy's candidate and leave the next update printing warnings.
+ui_step 70 "Sincronizando guardián de versiones"
 run_version_guard
 PACMAN_CONF_CHANGED=false
 
+ui_step 72 "Verificando archivos de arranque (Limine/UKI)"
 if ! rebuild_limine_boot_files; then
   die 'Limine boot-file preparation did not complete. Do not reboot until the reported issue is fixed.'
 fi
@@ -1179,12 +1346,14 @@ else
   printf '\nWarning: the Omarchy Wayland session entry was not found.\n' >&2
 fi
 
+ui_step 78 "Aplicando defaults y provisionando usuario"
 printf '\nApplying Omarchy defaults and provisioning this existing user.\n'
 sync_existing_user_configs yes
 offer_enable_sddm_if_no_manager "$display_manager"
 
 final_display_manager=$(detect_display_manager)
 
+ui_step 100 "Instalación completada"
 cat <<'DONE'
 
 Omarchy packages and user defaults are installed. Existing desktops and

@@ -11,7 +11,206 @@ readonly SDDM_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-sddm"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-info() { printf '\n==> %s\n' "$*"; }
+info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_ACCENT")" "$(ui_fg "$UI_FG")" "$*" "$(ui_rst)"; else printf '\n==> %s\n' "$*"; fi; }
+
+# --- Omarchy-style UI (visual only) ---
+UI_ACTIVE=false
+UI_MODE="install"
+UI_PERCENT=0
+UI_STATUS="Preparando..."
+UI_THEME_NAME="tokyo-night"
+UI_BG="#1a1b26"; UI_FG="#a9b1d6"; UI_ACCENT="#7aa2f7"; UI_ACCENT2="#9ece6a"; UI_MUTED="#414868"
+UI_HEADER_LINES=0
+UI_LOGO_LINES=()
+if [[ -r /usr/share/omarchy/logo.txt ]]; then
+  mapfile -t UI_LOGO_LINES < /usr/share/omarchy/logo.txt
+else
+  mapfile -t UI_LOGO_LINES <<'LOGO'
+                 ▄▄▄
+ ▄█████▄    ▄███████████▄    ▄███████   ▄███████   ▄███████   ▄█   █▄    ▄█   █▄
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   ███  ███   ███  ███   ███
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   █▀   ███   ███  ███   ███
+███   ███  ███   ███   ███ ▄███▄▄▄███ ▄███▄▄▄██▀  ███       ▄███▄▄▄███▄ ███▄▄▄███
+███   ███  ███   ███   ███ ▀███▀▀▀███ ▀███▀▀▀▀    ███      ▀▀███▀▀▀███  ▀▀▀▀▀▀███
+███   ███  ███   ███   ███  ███   ███ ██████████  ███   █▄   ███   ███  ▄██   ███
+███   ███  ███   ███   ███  ███   ███  ███   ███  ███   ███  ███   ███  ███   ███
+ ▀█████▀    ▀█   ███   █▀   ███   █▀   ███   ███  ███████▀   ███   █▀    ▀█████▀
+                                       ███   █▀
+LOGO
+fi
+
+ui_hex_rgb() { local hex="${1#\#}"; printf '%d;%d;%d' "0x${hex:0:2}" "0x${hex:2:2}" "0x${hex:4:2}"; }
+ui_fg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[38;2;%sm' "$c"; }
+ui_bg() { local c; c=$(ui_hex_rgb "$1"); printf '\033[48;2;%sm' "$c"; }
+ui_rst() { printf '\033[0m'; $UI_ACTIVE && printf '%s%s' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_FG")" || true; }
+ui_repeat() { local n=$1 ch=$2 out=""; while (( ${#out} < n )); do out+="$ch"; done; printf '%s' "${out:0:n}"; }
+ui_cols() { tput cols 2>/dev/null || echo 100; }
+ui_lines() { tput lines 2>/dev/null || echo 30; }
+
+ui_is_dark_theme() {
+  local file="$1" mode bg r g b lum
+  mode=$(awk -F= '/^mode[[:space:]]*=/{gsub(/[ "]/,"",$2); print tolower($2); exit}' "$file" 2>/dev/null || true)
+  [[ "$mode" == "light" ]] && return 1
+  [[ "$mode" == "dark" ]] && return 0
+  bg=$(awk -F= '/^background[[:space:]]*=/{gsub(/[ "]/,"",$2); print $2; exit}' "$file" 2>/dev/null || true)
+  if [[ $bg =~ ^#([0-9a-fA-F]{6})$ ]]; then
+    r=$((16#${BASH_REMATCH[1]:0:2})); g=$((16#${BASH_REMATCH[1]:2:2})); b=$((16#${BASH_REMATCH[1]:4:2}))
+    lum=$(( (r*299 + g*587 + b*114) / 1000 ))
+    (( lum < 140 )) && return 0 || return 1
+  fi
+  return 0
+}
+
+ui_read_theme() {
+  local file="$1" key val
+  while IFS='=' read -r key val; do
+    key="${key// /}"; val="${val# }"; val="${val%% }"; val="${val//\"/}"; val="${val//\'/}"
+    [[ $val =~ ^#[0-9a-fA-F]{6}$ ]] || continue
+    case "$key" in
+      background) UI_BG="$val" ;;
+      foreground) UI_FG="$val" ;;
+      accent) UI_ACCENT="$val" ;;
+      green) UI_ACCENT2="$val" ;;
+      muted|selection) [[ $key == "muted" ]] && UI_MUTED="$val" ;;
+    esac
+  done < <(grep -E '^(background|foreground|accent|green|muted)[[:space:]]*=' "$file" 2>/dev/null || true)
+}
+
+ui_pick_theme() {
+  local -a themes=() f choice
+  if [[ -d /usr/share/omarchy/themes ]]; then
+    while IFS= read -r -d '' f; do ui_is_dark_theme "$f" && themes+=("$f"); done < <(find /usr/share/omarchy/themes -mindepth 2 -maxdepth 2 -name colors.toml -print0 2>/dev/null)
+  fi
+  if (( ${#themes[@]} > 0 )); then
+    choice="${themes[RANDOM % ${#themes[@]}]}"
+    UI_THEME_NAME="$(basename "$(dirname "$choice")")"
+    ui_read_theme "$choice"
+  else
+    UI_THEME_NAME="tokyo-night"
+  fi
+}
+
+ui_apply_theme() {
+  $UI_ACTIVE || return 0
+  local bgc; bgc=$(ui_hex_rgb "$UI_BG")
+  printf '\033]10;rgb:%02x/%02x/%02x\007' "0x${UI_FG:1:2}" "0x${UI_FG:3:2}" "0x${UI_FG:5:2}" 2>/dev/null || true
+  printf '\033]11;rgb:%02x/%02x/%02x\007' "0x${UI_BG:1:2}" "0x${UI_BG:3:2}" "0x${UI_BG:5:2}" 2>/dev/null || true
+  printf '\033]12;rgb:%02x/%02x/%02x\007' "0x${UI_ACCENT:1:2}" "0x${UI_ACCENT:3:2}" "0x${UI_ACCENT:5:2}" 2>/dev/null || true
+  printf '\033[48;2;%sm\033[2J\033[H' "$bgc" 2>/dev/null || true
+}
+
+ui_center_pad() {
+  local text="$1" cols width
+  cols=$(ui_cols)
+  width=$(python3 - "$text" <<'PY'
+import sys,unicodedata
+s=sys.argv[1]; n=0
+for c in s:
+    if unicodedata.east_asian_width(c) in ('W','F'): n+=2
+    elif unicodedata.combining(c): pass
+    else: n+=1
+print(n)
+PY
+  )
+  ui_repeat $(( (cols - width) / 2 )) " "
+}
+
+ui_draw() {
+  $UI_ACTIVE || return 0
+  local percent="$UI_PERCENT" status="$UI_STATUS" cols logo_width=0 line lw
+  local fill_percent=$percent
+  [[ "$UI_MODE" == "uninstall" ]] && fill_percent=$((100 - percent))
+  cols=$(ui_cols)
+  tput cup 0 0 2>/dev/null || printf '\033[H'
+  for line in "${UI_LOGO_LINES[@]}"; do
+    lw=$(python3 - "$line" <<'PY'
+import sys,unicodedata
+s=sys.argv[1]; n=0
+for c in s:
+    if unicodedata.east_asian_width(c) in ('W','F'): n+=2
+    elif unicodedata.combining(c): pass
+    else: n+=1
+print(n)
+PY
+)
+    (( lw > logo_width )) && logo_width=$lw
+  done
+  (( logo_width > cols-4 )) && logo_width=$((cols-4))
+  local pad=$(( (cols - logo_width) / 2 )); (( pad < 0 )) && pad=0
+  local padstr; padstr=$(ui_repeat "$pad" " ")
+  printf '%s%*s\033[K\n' "$(ui_bg "$UI_BG")" "$cols" ""
+  local i=0 total=${#UI_LOGO_LINES[@]}
+  for line in "${UI_LOGO_LINES[@]}"; do
+    printf '%s%s' "$(ui_bg "$UI_BG")" "$padstr"
+    python3 - "$line" "$fill_percent" "$i" "$total" "$UI_ACCENT2" "$UI_ACCENT" "$UI_MUTED" "$UI_BG" <<'PY'
+import sys
+s=sys.argv[1]; percent=int(sys.argv[2]); row=int(sys.argv[3]); total=int(sys.argv[4])
+acc2,acc,mut,bg=sys.argv[5:9]
+def hr(h): h=h.lstrip('#'); return f"{int(h[0:2],16)};{int(h[2:4],16)};{int(h[4:6],16)}"
+filled_rows=(percent/100.0)*total; from_bottom=(total-1-row)
+if percent>=100: color=acc2
+elif percent<=0: color=mut
+elif from_bottom < int(filled_rows): color=acc2
+elif from_bottom == int(filled_rows) and (filled_rows-int(filled_rows))>0: color=acc
+else: color=mut
+for c in s: sys.stdout.write(f"\033[38;2;{hr(color)};48;2;{hr(bg)}m{c}")
+sys.stdout.write('\033[K')
+PY
+    printf '\n'
+    ((i++)) || true
+  done
+  local bar_width=$logo_width; (( bar_width < 20 )) && bar_width=$((cols-10)); (( bar_width > cols-4 )) && bar_width=$((cols-4))
+  local bpad; bpad=$(( (cols-bar_width)/2 )); (( bpad < 0 )) && bpad=0
+  local bpadstr; bpadstr=$(ui_repeat "$bpad" " ")
+  local filled=$(( bar_width * fill_percent / 100 )); local empty=$(( bar_width - filled ))
+  printf '%s%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$bpadstr" "$(ui_fg "$UI_ACCENT2")" "$(ui_repeat "$filled" "█")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$empty" "░")"
+  local info_line; info_line=$(printf ' %3d%%  •  tema: %s  •  %s ' "$percent" "$UI_THEME_NAME" "$UI_MODE")
+  local ip; ip=$(ui_center_pad "$info_line")
+  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$ip" "$(ui_fg "$UI_ACCENT")" "$info_line" "$(ui_rst)"
+  local sp; sp=$(ui_center_pad "$status")
+  printf '%s%s%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$sp" "$(ui_fg "$UI_FG")" "$status" "$(ui_rst)"
+  printf '%s%s%s\033[K\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_MUTED")" "$(ui_repeat "$cols" "─")"
+  ui_rst
+  tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+}
+
+ui_step() {
+  local percent="$1" status="$2"
+  UI_PERCENT="$percent"
+  UI_STATUS="$status"
+  if $UI_ACTIVE; then ui_draw; else info "$status"; fi
+}
+
+ui_cleanup() {
+  local status=$?
+  if $UI_ACTIVE; then
+    tput sgr0 2>/dev/null || true
+    tput cnorm 2>/dev/null || true
+    local lines; lines=$(ui_lines)
+    tput csr 0 "$((lines-1))" 2>/dev/null || true
+    printf '\033]110\007\033]111\007\033]112\007\033[0m' 2>/dev/null || true
+  fi
+  return "$status"
+}
+
+ui_init() {
+  UI_MODE="$1"
+  [[ -t 1 ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  UI_ACTIVE=true
+  ui_pick_theme
+  ui_apply_theme
+  UI_HEADER_LINES=$(( 1 + ${#UI_LOGO_LINES[@]} + 4 ))
+  tput clear 2>/dev/null || printf '\033[2J\033[H'
+  tput civis 2>/dev/null || true
+  local lines; lines=$(ui_lines)
+  tput csr "$UI_HEADER_LINES" "$((lines-1))" 2>/dev/null || true
+  tput cup "$UI_HEADER_LINES" 0 2>/dev/null || true
+  ui_draw
+}
+
+
+trap ui_cleanup EXIT
 
 confirm() {
   local prompt=$1 default=${2:-no} answer
@@ -68,6 +267,9 @@ NOTICE
 
 confirm 'Continue with the uninstallation?' no || die 'Cancelled; no changes made.'
 
+ui_init "uninstall"
+ui_step 5 "Preparando desinstalación"
+
 backup="$HOME/.local/backups/omarchy-uninstall-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$backup"
 state_paths=(
@@ -85,12 +287,14 @@ for path in "${state_paths[@]}"; do
 done
 
 if ((${#existing_paths[@]})); then
-  info 'Archiving Omarchy-specific user data'
+  ui_step 15 "Archivando datos de usuario de Omarchy"
+info 'Archiving Omarchy-specific user data'
   tar -C "$HOME" -cpf "$backup/user-data.tar" -- "${existing_paths[@]}"
 fi
 
 if ((${#packages[@]})); then
-  info 'Removing Omarchy-named packages only'
+  ui_step 35 "Quitando paquetes Omarchy"
+info 'Removing Omarchy-named packages only'
   # No -s or -n: do not cascade into shared dependencies or purge user data.
   sudo pacman -R -- "${packages[@]}"
 fi
@@ -128,7 +332,8 @@ if [[ -f $SESSION_LINK_MARKER ]]; then
       printf 'Keeping %s because it is now owned by package %s.\n' "$SESSION_COMPAT_LINK" "$session_owner"
     else
       sudo rm -f -- "$SESSION_COMPAT_LINK"
-      info 'Removed the generic Wayland session link created by this installer'
+      ui_step 55 "Limpiando integración de sesión"
+info 'Removed the generic Wayland session link created by this installer'
     fi
   fi
 fi
@@ -147,7 +352,8 @@ if ((${#existing_paths[@]})); then
 fi
 
 if grep -Eq '^\[(omarchy|omarchy-cachyos-pins)\]' "$PACMAN_CONF"; then
-  info 'Removing the [omarchy] and version guard repository configuration'
+  ui_step 65 "Restaurando configuración de pacman/repos"
+info 'Removing the [omarchy] and version guard repository configuration'
   conf_backup="${PACMAN_CONF}.before-omarchy-uninstall.$(date +%Y%m%d-%H%M%S)"
   sudo cp -a "$PACMAN_CONF" "$conf_backup"
   temporary_conf=$(mktemp)
@@ -165,7 +371,8 @@ if grep -Eq '^\[(omarchy|omarchy-cachyos-pins)\]' "$PACMAN_CONF"; then
 fi
 
 if [[ -e /usr/local/bin/omarchy-cachyos-version-check ]]; then
-  info 'Removing the CachyOS/Omarchy version guard'
+  ui_step 80 "Eliminando guardián de versiones"
+info 'Removing the CachyOS/Omarchy version guard'
   sudo rm -f -- /usr/local/bin/omarchy-cachyos-version-check
 fi
 for hook_file in \
@@ -178,10 +385,12 @@ for state_path in "$INSTALL_STATE_DIR/version-check.conf" "$INSTALL_STATE_DIR/pi
 done
 
 if sudo pacman-key --list-keys "$OMARCHY_KEY_FINGERPRINT" >/dev/null 2>&1; then
-  info 'Removing the locally trusted Omarchy signing key'
+  ui_step 92 "Eliminando llave de firma Omarchy"
+info 'Removing the locally trusted Omarchy signing key'
   sudo pacman-key --delete "$OMARCHY_KEY_FINGERPRINT" || printf 'Warning: key removal failed; remove it manually if desired.\n' >&2
 fi
 
+ui_step 100 "Desinstalación completada"
 cat <<DONE
 
 Omarchy packages and repository configuration have been removed.
