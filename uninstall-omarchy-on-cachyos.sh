@@ -8,7 +8,10 @@ readonly SESSION_COMPAT_LINK="/usr/share/wayland-sessions/omarchy-cachyos.deskto
 readonly INSTALL_STATE_DIR="/var/lib/omarchy-on-cachyos"
 readonly SESSION_LINK_MARKER="$INSTALL_STATE_DIR/created-wayland-session-link"
 readonly SDDM_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-sddm"
+readonly GREETD_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-greetd"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
+readonly NO_ENCRYPT_DROPIN="/etc/mkinitcpio.conf.d/99-omarchy-cachyos-no-encrypt.conf"
+readonly NO_ENCRYPT_MARKER="$INSTALL_STATE_DIR/created-no-encrypt-dropin"
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 info() { if $UI_ACTIVE; then printf '%s%s==>%s %s%s\n' "$(ui_bg "$UI_BG")" "$(ui_fg "$UI_ACCENT")" "$(ui_fg "$UI_FG")" "$*" "$(ui_rst)"; else printf '\n==> %s\n' "$*"; fi; }
@@ -318,31 +321,41 @@ info 'Removing Omarchy-named packages only'
   sudo pacman -R -- "${packages[@]}"
 fi
 
-if [[ -f $SDDM_ENABLED_MARKER ]] && command -v systemctl >/dev/null 2>&1; then
+if [[ -f $GREETD_ENABLED_MARKER || -f $SDDM_ENABLED_MARKER ]] && command -v systemctl >/dev/null 2>&1; then
+  dm_service="sddm.service"
+  dm_label="SDDM"
+  if [[ -f $GREETD_ENABLED_MARKER ]]; then
+    dm_service="greetd.service"
+    dm_label="greetd (Omarchy login)"
+  fi
   current_target=$(systemctl get-default 2>/dev/null || true)
   if [[ -f $DEFAULT_TARGET_MARKER && $current_target == graphical.target ]]; then
     original_target=$(<"$DEFAULT_TARGET_MARKER")
-    if systemctl is-enabled --quiet sddm.service 2>/dev/null; then
-      if ! confirm "This installer enabled SDDM and changed the default target from $original_target to graphical.target. Keep both?" yes; then
-        sudo systemctl disable sddm.service || printf 'Warning: could not disable SDDM; disable it manually if desired.\n' >&2
+    if systemctl is-enabled --quiet "$dm_service" 2>/dev/null; then
+      if ! confirm "This installer enabled $dm_label and changed the default target from $original_target to graphical.target. Keep both?" yes; then
+        sudo systemctl disable "$dm_service" || printf 'Warning: could not disable %s; disable it manually if desired.\n' "$dm_label" >&2
         sudo systemctl set-default "$original_target" || printf 'Warning: could not restore the previous default target (%s).\n' "$original_target" >&2
       else
-        printf 'Keeping SDDM and graphical.target enabled.\n'
+        printf 'Keeping %s and graphical.target enabled.\n' "$dm_label"
       fi
     else
-      if confirm "SDDM is already disabled. Restore the previous default target ($original_target)?" yes; then
+      if confirm "$dm_label is already disabled. Restore the previous default target ($original_target)?" yes; then
         sudo systemctl set-default "$original_target" || printf 'Warning: could not restore the previous default target (%s).\n' "$original_target" >&2
       else
         printf 'Leaving graphical.target unchanged.\n'
       fi
     fi
-  elif systemctl is-enabled --quiet sddm.service 2>/dev/null; then
-    if ! confirm 'This installer enabled SDDM. Keep it enabled after removing Omarchy?' yes; then
-      sudo systemctl disable sddm.service || printf 'Warning: could not disable SDDM; disable it manually if desired.\n' >&2
+  elif systemctl is-enabled --quiet "$dm_service" 2>/dev/null; then
+    if ! confirm "This installer enabled $dm_label. Keep it enabled after removing Omarchy?" yes; then
+      sudo systemctl disable "$dm_service" || printf 'Warning: could not disable %s; disable it manually if desired.\n' "$dm_label" >&2
     else
-      printf 'Keeping SDDM enabled. It may still be useful for another installed desktop.\n'
+      printf 'Keeping %s enabled. It may still be useful for another installed desktop.\n' "$dm_label"
     fi
   fi
+fi
+
+if [[ -f $NO_ENCRYPT_MARKER ]]; then
+  sudo rm -f -- "$NO_ENCRYPT_DROPIN" "$NO_ENCRYPT_MARKER"
 fi
 
 if [[ -f $SESSION_LINK_MARKER ]]; then
@@ -357,7 +370,7 @@ info 'Removed the generic Wayland session link created by this installer'
   fi
 fi
 
-sudo rm -f -- "$SESSION_LINK_MARKER" "$SDDM_ENABLED_MARKER" "$DEFAULT_TARGET_MARKER"
+sudo rm -f -- "$SESSION_LINK_MARKER" "$SDDM_ENABLED_MARKER" "$GREETD_ENABLED_MARKER" "$DEFAULT_TARGET_MARKER" "$NO_ENCRYPT_MARKER"
 sudo rmdir "$INSTALL_STATE_DIR" 2>/dev/null || true
 
 if ((${#existing_paths[@]})); then

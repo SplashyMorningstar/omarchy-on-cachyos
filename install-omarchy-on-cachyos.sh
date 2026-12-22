@@ -9,6 +9,24 @@ readonly OMARCHY_KEY_FINGERPRINT="40DFB630FF42BCFFB047046CF0134EE680CAC571"
 readonly OMARCHY_REPO="https://pkgs.omarchy.org/edge/\$arch"
 readonly MIN_OMARCHY_VERSION="4.5.0"
 readonly MIN_OMARCHY_DEV_VERSION="4.0.0.r7000"
+
+# Optional Omarchy bundled apps/tools (same package list as omarchy-remove-preinstalls).
+# These are not required for Omarchy to work.
+readonly -a OMARCHY_BUNDLED_PACKAGES=(
+  aether
+  cliamp
+  libreoffice-fresh
+  pinta
+  obsidian
+  omacut
+  monologue
+  omacalc
+  omawrite
+  hype
+  signed
+  fantasi
+  flowtunes
+)
 readonly PACMAN_CONF="/etc/pacman.conf"
 readonly OMARCHY_SESSION_LOCAL="/usr/local/share/wayland-sessions/omarchy.desktop"
 readonly OMARCHY_SESSION_STANDARD="/usr/share/wayland-sessions/omarchy.desktop"
@@ -16,7 +34,10 @@ readonly OMARCHY_SESSION_COMPAT="/usr/share/wayland-sessions/omarchy-cachyos.des
 readonly INSTALL_STATE_DIR="/var/lib/omarchy-on-cachyos"
 readonly SESSION_LINK_MARKER="$INSTALL_STATE_DIR/created-wayland-session-link"
 readonly SDDM_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-sddm"
+readonly GREETD_ENABLED_MARKER="$INSTALL_STATE_DIR/enabled-greetd"
 readonly DEFAULT_TARGET_MARKER="$INSTALL_STATE_DIR/default-target-before-sddm"
+readonly NO_ENCRYPT_DROPIN="/etc/mkinitcpio.conf.d/99-omarchy-cachyos-no-encrypt.conf"
+readonly NO_ENCRYPT_MARKER="$INSTALL_STATE_DIR/created-no-encrypt-dropin"
 readonly VERSION_CHECK_BIN="/usr/local/bin/omarchy-cachyos-version-check"
 readonly VERSION_CHECK_CONFIG="$INSTALL_STATE_DIR/version-check.conf"
 readonly PINS_DIR="$INSTALL_STATE_DIR/pins"
@@ -252,10 +273,11 @@ ui_finish_screen() {
   tput civis 2>/dev/null || true
 
   render_finish() {
-    local bg_s sel_s unsel_s txt_s mut_s
+    local bg_s sel_s unsel_s txt_s mut_s acc_b
     if $UI_USE_VT_PALETTE; then
       bg_s=$'\033[0;37;40m'
       sel_s=$'\033[0;30;42m'
+      acc_b=$'\033[0;32;40m'
       unsel_s=$'\033[0;90;40m'
       txt_s=$'\033[0;37;40m'
       mut_s=$'\033[0;90;40m'
@@ -265,6 +287,7 @@ ui_finish_screen() {
       gnc=$(ui_hex_rgb "$UI_ACCENT2"); mutc=$(ui_hex_rgb "$UI_MUTED")
       bg_s="\033[0;38;2;${fgc};48;2;${bgc}m"
       sel_s="\033[0;38;2;${bgc};48;2;${gnc}m"
+      acc_b="\033[0;38;2;${gnc};48;2;${bgc}m"
       unsel_s="\033[0;38;2;${mutc};48;2;${bgc}m"
       txt_s="\033[0;38;2;${fgc};48;2;${bgc}m"
       mut_s="\033[0;38;2;${mutc};48;2;${bgc}m"
@@ -274,27 +297,29 @@ ui_finish_screen() {
     tput cup "$top_row" 0 2>/dev/null || true
     local line
     for line in "${UI_LOGO_LINES[@]}"; do
-      printf '%b%s%s%s%b\n' "$bg_s" "$lpadstr" "$(ui_fg "$UI_ACCENT2")" "$line" "$bg_s"
+      printf '%b%s%b%s%b\n' "$bg_s" "$lpadstr" "$acc_b" "$line" "$bg_s"
     done
     printf '\n'
     local msg="Instalación terminada"
     local mp; mp=$(ui_center_pad "$msg")
     printf '%b%s%b%s%b\n\n' "$bg_s" "$mp" "$txt_s" "$msg" "$bg_s"
 
-    local b_top="┌──────────────┐    ┌──────────────┐"
-    local b_bot="└──────────────┘    └──────────────┘"
+    # Odd total width (16 + 5 + 16 = 37) matches logo/title parity, and explicit
+    # $acc_b/$bg_s resets prevent the selected green background from bleeding
+    # onto the closing box border.
+    local b_top="┌──────────────┐     ┌──────────────┐"
     local bp; bp=$(ui_center_pad "$b_top")
     if (( selected == 0 )); then
-      printf '%b%s%s%s%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "┌──────────────┐    $(ui_fg "$UI_MUTED")┌──────────────┐" "$bg_s"
-      printf '%b%s%s│%b    Reboot    %s│%b    %b│    Salir     │%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "$sel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s" "$unsel_s" "$bg_s"
-      printf '%b%s%s%s%b\n' "$bg_s" "$bp" "$(ui_fg "$UI_ACCENT2")" "└──────────────┘    $(ui_fg "$UI_MUTED")└──────────────┘" "$bg_s"
+      printf '%b%s%b┌──────────────┐%b     %b┌──────────────┐%b\n' "$bg_s" "$bp" "$acc_b" "$bg_s" "$unsel_s" "$bg_s"
+      printf '%b%s%b│ %b   Reboot   %b │%b     %b│    Salir     │%b\n' "$bg_s" "$bp" "$acc_b" "$sel_s" "$acc_b" "$bg_s" "$unsel_s" "$bg_s"
+      printf '%b%s%b└──────────────┘%b     %b└──────────────┘%b\n' "$bg_s" "$bp" "$acc_b" "$bg_s" "$unsel_s" "$bg_s"
     else
-      printf '%b%s%b┌──────────────┐    %s┌──────────────┐%b\n' "$bg_s" "$bp" "$unsel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
-      printf '%b%s%b│    Reboot    │%b    %s│%b    Salir     %s│%b\n' "$bg_s" "$bp" "$unsel_s" "$bg_s" "$(ui_fg "$UI_ACCENT2")" "$sel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
-      printf '%b%s%b└──────────────┘    %s└──────────────┘%b\n' "$bg_s" "$bp" "$unsel_s" "$(ui_fg "$UI_ACCENT2")" "$bg_s"
+      printf '%b%s%b┌──────────────┐%b     %b┌──────────────┐%b\n' "$bg_s" "$bp" "$unsel_s" "$bg_s" "$acc_b" "$bg_s"
+      printf '%b%s%b│    Reboot    │%b     %b│ %b   Salir    %b │%b\n' "$bg_s" "$bp" "$unsel_s" "$bg_s" "$acc_b" "$sel_s" "$acc_b" "$bg_s"
+      printf '%b%s%b└──────────────┘%b     %b└──────────────┘%b\n' "$bg_s" "$bp" "$unsel_s" "$bg_s" "$acc_b" "$bg_s"
     fi
     printf '\n'
-    local hint="Usa ←/→ o Tab para elegir • Enter para confirmar"
+    local hint="Usa ←/→ o Tab para elegir • Enter = confirmar"
     local hp; hp=$(ui_center_pad "$hint")
     printf '%b%s%b%s%b\n' "$bg_s" "$hp" "$mut_s" "$hint" "$bg_s"
   }
@@ -526,6 +551,56 @@ configure_limine_update_compatibility() {
   info 'Pointed Limine snapshot synchronization at the existing CachyOS boot entry'
 }
 
+is_root_encrypted() {
+  local root_src
+  root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+  root_src=${root_src%%\[*}
+  if [[ -n $root_src ]] && command -v lsblk >/dev/null 2>&1; then
+    if lsblk -srno TYPE "$root_src" 2>/dev/null | grep -qx 'crypt'; then
+      return 0
+    fi
+  fi
+  if [[ -r /proc/cmdline ]] && grep -Eq '(^|[[:space:]])(cryptdevice=|rd\.luks\.)' /proc/cmdline; then
+    return 0
+  fi
+  return 1
+}
+
+configure_unencrypted_initramfs_hooks() {
+  # Omarchy 4.6's 00-omarchy-hooks.conf always includes `encrypt` in HOOKS,
+  # even on standard unencrypted CachyOS installs. Strip `encrypt`/`sd-encrypt`
+  # via a late drop-in when root is not LUKS-encrypted so boot avoids spurious
+  # disk-encryption prompts/warnings.
+  if is_root_encrypted; then
+    return 0
+  fi
+  [[ -r /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf ]] || return 0
+
+  local tmp
+  tmp=$(mktemp)
+  cat >"$tmp" <<'NO_ENCRYPT'
+# Managed by install-omarchy-on-cachyos.sh: root filesystem is not encrypted.
+# Remove encrypt/sd-encrypt from Omarchy's default HOOKS baseline so initramfs
+# does not expect a LUKS volume on a standard unencrypted CachyOS installation.
+_omarchy_cachyos_hooks=()
+for _omarchy_cachyos_hook in "${HOOKS[@]:-}"; do
+  [[ $_omarchy_cachyos_hook == "encrypt" || $_omarchy_cachyos_hook == "sd-encrypt" ]] && continue
+  _omarchy_cachyos_hooks+=("$_omarchy_cachyos_hook")
+done
+HOOKS=("${_omarchy_cachyos_hooks[@]}")
+unset _omarchy_cachyos_hooks _omarchy_cachyos_hook
+NO_ENCRYPT
+  if sudo install -m 644 -o root -g root "$tmp" "$NO_ENCRYPT_DROPIN" &&
+    sudo install -d -m 755 "$INSTALL_STATE_DIR" &&
+    sudo touch "$NO_ENCRYPT_MARKER"; then
+    info 'Root is not encrypted; disabled the initramfs encrypt hook for CachyOS'
+    LIMINE_UPDATE_REQUIRED=true
+  else
+    printf 'Warning: could not write %s; initramfs may include the unused encrypt hook.\n' "$NO_ENCRYPT_DROPIN" >&2
+  fi
+  rm -f -- "$tmp"
+}
+
 rebuild_limine_boot_files() {
   local build_log sync_log
   if [[ $LIMINE_UPDATE_REQUIRED == true ]]; then
@@ -749,60 +824,100 @@ register_wayland_session() {
   fi
 }
 
+configure_greetd_login() {
+  local username=${1:-}
+  [[ -n $username ]] || return 1
+  command -v omarchy-system-login >/dev/null 2>&1 || return 1
+  command -v greetd >/dev/null 2>&1 || return 1
+
+  # Standard unencrypted CachyOS installs should prompt for the user password
+  # in greetd instead of enabling autologin (Omarchy ISO uses autologin only
+  # because LUKS already authenticated the owner at boot).
+  info "Configuring Omarchy's greetd login screen for '$username'"
+  if ! sudo omarchy-system-login "$username"; then
+    printf 'Warning: could not configure greetd via omarchy-system-login.\n' >&2
+    return 1
+  fi
+  if command -v omarchy-theme-set-splash >/dev/null 2>&1; then
+    omarchy-theme-set-splash || printf 'Warning: could not theme the greetd login screen; next theme change will retry.\n' >&2
+  fi
+  return 0
+}
+
 offer_enable_sddm_if_no_manager() {
-  local default_target
+  local default_target service_name label marker
   [[ ${1:-unknown} == none ]] || return 0
   [[ -d /run/systemd/system ]] || {
     printf 'No systemd display manager was detected. Configure a Wayland-capable login manager manually.\n' >&2
     return 0
   }
 
-  cat <<'SDDM_NOTICE'
-No enabled display manager was detected. Omarchy's package installs SDDM as a
-dependency, but this installer will not enable a login manager without consent.
-Enabling SDDM may also change the system default target to graphical.target.
-Answer No or press Enter to leave SDDM disabled and configure your preferred
-login manager yourself.
+  # Omarchy 4.6 replaced SDDM with greetd + Omarchy's splash greeter.
+  if command -v greetd >/dev/null 2>&1 && command -v omarchy-system-login >/dev/null 2>&1; then
+    service_name="greetd.service"
+    label="Omarchy login screen (greetd)"
+    marker="$GREETD_ENABLED_MARKER"
+    cat <<'GREETD_NOTICE'
+No enabled display manager was detected. Omarchy 4.6 uses greetd for its
+native login screen instead of SDDM. Enabling greetd may also change the
+system default target to graphical.target.
+GREETD_NOTICE
+  elif command -v sddm >/dev/null 2>&1; then
+    service_name="sddm.service"
+    label="SDDM"
+    marker="$SDDM_ENABLED_MARKER"
+    cat <<'SDDM_NOTICE'
+No enabled display manager was detected. SDDM is installed, and this installer
+will not enable a login manager without consent. Enabling SDDM may also change
+the system default target to graphical.target.
 SDDM_NOTICE
-  if confirm 'Enable SDDM for the next boot?' no; then
+  else
+    printf 'No enabled display manager (greetd or SDDM) was found. Enable a Wayland-capable login manager manually.\n' >&2
+    return 0
+  fi
+
+  if confirm "Enable $label for the next boot?" yes; then
+    if [[ $service_name == "greetd.service" ]]; then
+      configure_greetd_login "$(id -un)" || true
+    fi
     default_target=$(systemctl get-default 2>/dev/null || true)
     [[ -n $default_target ]] || {
-      printf 'Warning: could not determine the system default target; SDDM was not enabled.\n' >&2
+      printf 'Warning: could not determine the system default target; %s was not enabled.\n' "$label" >&2
       return 0
     }
     if ! sudo install -d -m 755 "$INSTALL_STATE_DIR"; then
-      printf 'Warning: could not prepare installer state; SDDM was not enabled.\n' >&2
+      printf 'Warning: could not prepare installer state; %s was not enabled.\n' "$label" >&2
       return 0
     fi
     if [[ $default_target != graphical.target ]] &&
       ! printf '%s\n' "$default_target" | sudo tee "$DEFAULT_TARGET_MARKER" >/dev/null; then
-      printf 'Warning: could not save the current default target; SDDM was not enabled.\n' >&2
+      printf 'Warning: could not save the current default target; %s was not enabled.\n' "$label" >&2
       return 0
     fi
-    if ! sudo systemctl enable sddm.service; then
+    if ! sudo systemctl enable "$service_name"; then
       sudo rm -f -- "$DEFAULT_TARGET_MARKER"
-      printf 'Warning: could not enable SDDM. Enable a Wayland-capable display manager manually.\n' >&2
+      printf 'Warning: could not enable %s. Enable a Wayland-capable display manager manually.\n' "$service_name" >&2
       return 0
     fi
 
     if [[ $default_target != graphical.target ]] && ! sudo systemctl set-default graphical.target; then
-      sudo systemctl disable sddm.service || true
+      sudo systemctl disable "$service_name" || true
       sudo rm -f -- "$DEFAULT_TARGET_MARKER"
-      printf 'Warning: could not select graphical.target; SDDM was disabled again.\n' >&2
+      printf 'Warning: could not select graphical.target; %s was disabled again.\n' "$label" >&2
       return 0
     fi
 
-    if ! sudo touch "$SDDM_ENABLED_MARKER"; then
-      sudo systemctl disable sddm.service || true
+    if ! sudo touch "$marker"; then
+      sudo systemctl disable "$service_name" || true
       [[ $default_target == graphical.target ]] || sudo systemctl set-default "$default_target" || true
       sudo rm -f -- "$DEFAULT_TARGET_MARKER"
-      printf 'Warning: could not save installer state; SDDM was disabled again.\n' >&2
+      printf 'Warning: could not save installer state; %s was disabled again.\n' "$label" >&2
       return 0
     fi
 
-    printf 'SDDM is enabled. Reboot to reach the Omarchy login session.\n'
+    printf '%s is enabled. Reboot to reach the Omarchy login session.\n' "$label"
   else
-    printf 'SDDM remains disabled. To use it later, run: sudo systemctl enable sddm.service\n'
+    printf '%s remains disabled. To use it later, run: sudo systemctl enable %s\n' "$label" "$service_name"
   fi
 }
 
@@ -828,6 +943,25 @@ WARNING
   package_list='/usr/share/omarchy/install/omarchy-base.packages'
   [[ -r $package_list ]] || die "Omarchy base package list not found: $package_list"
   mapfile -t base_packages < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$package_list")
+
+  local install_bundled_apps=${INSTALL_BUNDLED_APPS:-yes}
+  if [[ $install_bundled_apps != yes ]]; then
+    local -a filtered_packages=() bundled
+    local package skip
+    for package in "${base_packages[@]}"; do
+      skip=false
+      for bundled in "${OMARCHY_BUNDLED_PACKAGES[@]}"; do
+        if [[ $package == "$bundled" ]]; then
+          skip=true
+          break
+        fi
+      done
+      [[ $skip == true ]] || filtered_packages+=("$package")
+    done
+    base_packages=("${filtered_packages[@]}")
+    info 'Skipping Omarchy bundled apps/tools as requested'
+  fi
+
   if pacman -Q tealdeer >/dev/null 2>&1; then
     local -a filtered_packages=()
     local package
@@ -879,8 +1013,12 @@ WARNING
     printf 'Warning: omarchy-theme-set-browser is unavailable; browser colors may not follow Omarchy themes.\n' >&2
   fi
 
-  if ! seed_sddm_last_user "$(id -un)"; then
-    printf 'Warning: SDDM may need a last-user value before its password-only Omarchy greeter can log in.\n' >&2
+  if command -v greetd >/dev/null 2>&1 && command -v omarchy-system-login >/dev/null 2>&1; then
+    configure_greetd_login "$(id -un)" || true
+  elif command -v sddm >/dev/null 2>&1; then
+    if ! seed_sddm_last_user "$(id -un)"; then
+      printf 'Warning: SDDM may need a last-user value before its password-only Omarchy greeter can log in.\n' >&2
+    fi
   fi
 
   register_wayland_session "$(detect_display_manager)"
@@ -1280,7 +1418,15 @@ if [[ ${1:-} == '--apply-version-guard' ]]; then
 fi
 
 if [[ ${1:-} == '--apply-user-configs' ]]; then
-  [[ $# -eq 1 ]] || die 'Usage: install-omarchy-on-cachyos.sh --apply-user-configs'
+  INSTALL_BUNDLED_APPS=yes
+  if [[ ${2:-} == '--skip-bundled-apps' ]]; then
+    INSTALL_BUNDLED_APPS=no
+    shift
+  elif [[ ${2:-} == '--with-bundled-apps' ]]; then
+    INSTALL_BUNDLED_APPS=yes
+    shift
+  fi
+  [[ $# -eq 1 ]] || die 'Usage: install-omarchy-on-cachyos.sh --apply-user-configs [--skip-bundled-apps|--with-bundled-apps]'
   display_manager=$(detect_display_manager)
   sync_existing_user_configs
   offer_enable_sddm_if_no_manager "$display_manager"
@@ -1358,14 +1504,16 @@ fi
 cat <<'NOTICE'
 This installs Omarchy's official edge packages on this existing CachyOS
 installation. It does NOT format or repartition disks and does NOT uninstall
-your existing desktop or switch an enabled display manager. Omarchy's upstream
-package depends on SDDM, so SDDM will be installed if it is missing.
+your existing desktop or switch an enabled display manager. Omarchy 4.6 uses
+greetd (with Omarchy's native login screen) instead of SDDM.
 
 It also installs Omarchy's base package set, backs up and applies Omarchy's
 defaults to this existing user's home, and runs Omarchy user provisioning.
-Matching user config files are replaced after being backed up under
-~/.local/backups/. Make a verified backup and Snapper snapshot first. Later
-Omarchy upgrades must be done with `omarchy update`.
+You can optionally skip Omarchy's bundled apps/tools (the same optional app
+list as Omarchy's "Remove preinstalled apps"); core Omarchy packages are still
+installed either way. Matching user config files are replaced after being backed
+up under ~/.local/backups/. Make a verified backup and Snapper snapshot first.
+Later Omarchy upgrades must be done with `omarchy update`.
 NOTICE
 
 case $display_manager in
@@ -1379,7 +1527,7 @@ case $display_manager in
     printf 'Warning: LXDM does not reliably launch Wayland sessions. The Omarchy session may not be selectable; use a Wayland-capable display manager.\n' >&2
     ;;
   none)
-    info 'No enabled display manager detected; after installation you can explicitly enable SDDM or leave it disabled.'
+    info 'No enabled display manager detected; after installation you can enable Omarchy login (greetd) or leave it disabled.'
     ;;
   unknown)
     info 'Could not identify the current display manager; it will not be switched automatically.'
@@ -1390,6 +1538,17 @@ case $display_manager in
 esac
 
 confirm 'Continue with the installation?' no || die 'Cancelled; no changes made.'
+
+INSTALL_BUNDLED_APPS=yes
+printf '\nOptional Omarchy apps\n'
+printf 'Omarchy includes optional bundled apps/tools (for example LibreOffice, Obsidian, Pinta, and Omarchy desktop apps).\n'
+printf "They are not required for Omarchy to work. This uses the same package list as Omarchy's \"Remove preinstalled apps\".\n"
+if confirm "Install Omarchy's bundled apps and tools?" yes; then
+  INSTALL_BUNDLED_APPS=yes
+else
+  INSTALL_BUNDLED_APPS=no
+  printf 'Bundled apps/tools will be skipped.\n'
+fi
 
 start_sudo_keepalive
 ui_init "install"
@@ -1628,6 +1787,7 @@ run_version_guard
 PACMAN_CONF_CHANGED=false
 
 ui_step 72 "Verificando archivos de arranque (Limine/UKI)"
+configure_unencrypted_initramfs_hooks
 if ! rebuild_limine_boot_files; then
   die 'Limine boot-file preparation did not complete. Do not reboot until the reported issue is fixed.'
 fi
@@ -1670,10 +1830,13 @@ DONE
 
 case $final_display_manager in
   none)
-    printf '\nNo display manager is enabled. Enable SDDM or configure another Wayland-capable manager before rebooting.\n'
+    printf '\nNo display manager is enabled. Enable greetd (Omarchy 4.6) or another Wayland-capable manager before rebooting.\n'
+    ;;
+  greetd)
+    printf '\nOmarchy login screen (greetd) is configured. Reboot to sign in directly to Omarchy.\n'
     ;;
   lxdm)
-    printf '\nLXDM may not be able to launch the Omarchy Wayland session. Switch to SDDM, GDM, LightDM, or Ly if it is not listed.\n'
+    printf '\nLXDM may not be able to launch the Omarchy Wayland session. Switch to greetd, SDDM, GDM, LightDM, or Ly if it is not listed.\n'
     ;;
   sddm)
     printf '\nUse the Omarchy (Hyprland uwsm) entry in SDDM.\n'

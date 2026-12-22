@@ -6,7 +6,8 @@ An unofficial, community-maintained installer that adds Omarchy 4 to an **existi
 
 - Installs on an already working CachyOS system: it does not format disks, partition, or install a bootloader.
 - Keeps **CachyOS as the default package source**, so its optimized builds keep being used; `[omarchy]` is added last for the packages it owns.
-- Runs a full system upgrade, installs Omarchy's base packages, and provisions the Wayland session. Existing desktops and display managers are preserved; SDDM is only enabled after confirmation if none is active. GDM, LightDM, and Ly are best-effort.
+- Runs a full system upgrade, installs Omarchy's base packages, and provisions the Wayland session. Existing desktops and display managers are preserved; Omarchy login (greetd) or SDDM is only enabled after confirmation if none is active. GDM, LightDM, and Ly are best-effort.
+- Optionally skips Omarchy's bundled apps/tools (same optional package list as Omarchy's "Remove preinstalled apps"); core Omarchy packages are still installed either way.
 - Backs up files it replaces under `~/.local/backups/`. Use a dedicated user if you want to isolate Omarchy from KDE or another desktop.
 - Installs a small version guard that keeps the two repositories aligned and protects deliberate package choices. It runs on the **edge** channel (`omarchy-dev`) and refreshes the guard automatically on every run.
 
@@ -34,7 +35,7 @@ chmod +x install-omarchy-on-cachyos.sh uninstall-omarchy-on-cachyos.sh
 
 Review the notice and answer **Yes** at the confirmation prompt (the default is **No**), then authenticate with sudo once. Pacman still shows its transaction summary and other decisions; the installer only auto-accepts Pacman's prompt to remove a package that conflicts with the requested Omarchy packages. It does not use `--noconfirm` or overwrite arbitrary files.
 
-When it finishes, log out and select **Omarchy (Hyprland uwsm)** (or the Omarchy Wayland session) in your display manager. If SDDM was enabled, reboot to start it.
+When it finishes, log out and select **Omarchy (Hyprland uwsm)** (or the Omarchy Wayland session) in your display manager. If Omarchy login (greetd) or SDDM was enabled, reboot to start it.
 
 For updates, use `omarchy update` from the Omarchy session.
 
